@@ -1,0 +1,33 @@
+# Benchmarks and scratch
+*.jsonl
+*.out
+*.log
+bench-*/
+results.jsonl
+
+# Model weights and caches (never commit these)
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+models/
+models-cache/
+kv-cache/
+logs/
+
+# Local overrides of the shipped config
+config/llama-swap.local.yaml
+*.local.yaml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

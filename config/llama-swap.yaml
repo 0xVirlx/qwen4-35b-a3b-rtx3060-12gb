@@ -1,0 +1,129 @@
+# llama-swap configuration for Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS on a single RTX 3060 12 GB.
+#
+# Three context profiles tuned against a 12 GB card and an 8-vCPU Zen 4 guest:
+#   qwen4-gsq-256k  84.9 tok/s greedy, ~202 tok/s prefill  (MTP draft, 5800 MiB MoE cache)
+#   qwen4-gsq-512k  67.0 tok/s greedy, ~250 tok/s prefill  (op-offload, 4600 MiB MoE cache)
+#   qwen4-gsq-1m    39.9 tok/s greedy                      (uBatch 16, 448 MiB MoE cache)
+#
+# Adjust every path to your own layout before running. The binary is a custom llama.cpp
+# build (tag sm86-znver4, commit 88a9a4c): CUDA sm_86 + AVX-512 for Zen 4.
+
+listen: 127.0.0.1:8080
+healthCheckTimeout: 600
+logLevel: info
+logToStdout: proxy,http
+
+# Metrics DB (optional; useful to compare profiles over time)
+store:
+  path: /models/logs/llama-swap-metrics.sqlite
+
+# One GPU, 12288 MiB total. Leave ~90 MiB for ECC/driver overhead and route on the rest.
+routing:
+  router:
+    use: capacity
+    settings:
+      capacity:
+        pools:
+          gpu0: 12200
+
+hooks:
+  on_startup:
+    preload:
+      - qwen4-gsq-256k          # fastest profile answers first request without a load
+
+models:
+
+  # ---------------------------------------------------------------- 256k, fastest
+  qwen4-gsq-256k:
+    useModelName: qwen4-gsq-256k
+    aliases:
+      - qwen4-256k
+      - qwen4-gsq-rco-256k
+    ttl: 0                      # stay resident until eviction
+    evict_cost: 150             # highest cost => last to be evicted
+    capacities:
+      gpu0: 12000
+    disableKeepAlives: true
+    compat:
+      ignoreWebsockets: true
+    env:
+      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-sm86-znver4
+    cmd: >-
+      /opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
+      -m /models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      --ple /models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
+      --mmproj /models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
+      --no-mmproj-offload
+      -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
+      -ngl 99 --n-cpu-moe 40 -c 262144 -fa on --jinja -np 1
+      -ctk q4_0 -ctv q4_0 -b 2048 -ub 64 -t 7
+      --op-offload --moe-cache-mib 5800
+      --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 1
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+      --presence-penalty 0.0 --repeat-penalty 1.0
+      --metrics --alias qwen4-gsq-256k --host 127.0.0.1 --port 8126
+    proxy: http://127.0.0.1:8126
+
+  # ---------------------------------------------------------------- 512k, balanced
+  qwen4-gsq-512k:
+    useModelName: qwen4-gsq-512k
+    aliases:
+      - qwen4-512k
+      - qwen4-gsq-rco-512k
+    ttl: 0
+    evict_cost: 150
+    capacities:
+      gpu0: 12000
+    disableKeepAlives: true
+    compat:
+      ignoreWebsockets: true
+    env:
+      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-sm86-znver4
+    cmd: >-
+      /opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
+      -m /models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      --ple /models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
+      --mmproj /models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
+      --no-mmproj-offload
+      -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
+      -ngl 99 --n-cpu-moe 40 -c 524288 -fa on --jinja -np 1
+      -ctk q4_0 -ctv q4_0 -b 2048 -ub 128 -t 7
+      --op-offload --moe-cache-mib 4600
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+      --presence-penalty 0.0 --repeat-penalty 1.0
+      --metrics --alias qwen4-gsq-512k --host 127.0.0.1 --port 8127
+    proxy: http://127.0.0.1:8127
+
+  # ---------------------------------------------------------------- 1M, full context
+  # Note: --no-op-offload and -ub 16 are deliberate. At 1M the q4_0 KV cache is 9448 MiB,
+  # so the ~268 MiB freed here is worth more as MoE cache than as prefill throughput.
+  qwen4-gsq-1m:
+    useModelName: qwen4-gsq-1m
+    aliases:
+      - qwen4-1m
+      - qwen4-gsq-rco
+      - qwen4-gsq
+      - qwen4-gsq-rco-1m
+    ttl: 0
+    evict_cost: 150
+    capacities:
+      gpu0: 12000
+    disableKeepAlives: true
+    compat:
+      ignoreWebsockets: true
+    env:
+      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-sm86-znver4
+    cmd: >-
+      /opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
+      -m /models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      --ple /models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
+      --mmproj /models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
+      --no-mmproj-offload
+      -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
+      -ngl 99 --n-cpu-moe 40 -c 1048576 -fa on --jinja -np 1
+      -ctk q4_0 -ctv q4_0 -b 2048 -ub 16 -t 7
+      --no-op-offload --moe-cache-mib 448
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+      --presence-penalty 0.0 --repeat-penalty 1.0
+      --metrics --alias qwen4-gsq-1m --host 127.0.0.1 --port 8128
+    proxy: http://127.0.0.1:8128
