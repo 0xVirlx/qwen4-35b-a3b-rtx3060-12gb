@@ -1,0 +1,30 @@
+{
+  "exe": "component:strata-q4-lite/strata-q4-lite",
+  "args": [
+    "--model",
+    "/models-cache/qwen4-strata/Qwen4-35B-A3B-Compact.strata",
+    "--ple-gguf",
+    "/models-cache/qwen4-strata/Qwen4-35B-A3B-PLE-Q4.gguf",
+    "--max-ctx",
+    "131072",
+    "--kv",
+    "q4_0",
+    "--vision",
+    "/models-cache/qwen4-strata/Qwen4-35B-A3B-Vision.strata",
+    "--vision-reserve-mib",
+    "380"
+  ],
+  "cwd": "/opt/llama/strata-v0.2.29/control",
+  "tokenizer": "/models-cache/qwen4-strata/data/packs/qwen4-35b-a3b-compact/tokenizer",
+  "model_name": "qwen4-35b-a3b-compact",
+  "arch": "qwen4exp_q4_lite",
+  "lib_dirs": [],
+  "port": 8140,
+  "drafting": "off",
+  "effort": "high",
+  "thinking": "on",
+  "ui_thinking_written": "on",
+  "backend": "cuda",
+  "host": "127.0.0.1",
+  "open_browser": false
+}

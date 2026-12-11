@@ -16,6 +16,77 @@ spends that budget differently, and the numbers above are what each choice was w
 
 ---
 
+## Deployed MVP (verified 2026-12-11, wave 6)
+
+The three profiles above are the tuning record. What is actually deployed today is **two profiles**,
+because a 2-slot 128k serving profile replaced both 256k and 512k:
+
+| | `qwen4-gsq-128k` | `qwen4-gsq-1m` |
+|---|---|---|
+| Engine | **Strata v0.2.29**, engine `strata-q4-lite` **0.1.78-kvfix** (`-DQ4LITE_BW_Q4=ON`) with `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1` | llama.cpp fork `llama-cpp-qwen4-opt-sm86-znver4` |
+| Context | **2 slots × 131072** (`--parallel 2`) | 1048576, 1 slot |
+| Resident | yes — `ttl: 0`, preloaded at startup, re-armed by `skynet-keepalive.timer` | no — `ttl: 300`, ~52 s to load |
+| Experts in VRAM | **96.0–96.1 %** of the expert bytes (9830–9838 of 10240; 84.5 % / 8650 at `--parallel 4`) | not placed by Strata |
+| Mixers arena | **370.8 MiB** at 2 slots (was 1236.5 MiB at 4) | — |
+| Decode | **~61.7–63.1 tok/s** single-stream, **14.8 tok/s** aggregate at c=4 (four streams over two slots) | ~6–13 tok/s |
+| Prefill | **~908 tok/s** at a 12.3k prompt, 953 at a 4k code-edit prompt | ~31 tok/s warm |
+| KV cache | **`q4_0`**, 0.70 GiB at 131072 tokens (was 1.00 GiB with `k8v4`) | `q4_0`, ~9448 MiB at 1M |
+| VRAM free under load | **423 MiB** (NVML minimum at c=4; the older 4-slot layout held 933 MiB) | ~65–99 MiB |
+| vs. `--parallel 4` | **+19.7 %** c=4 aggregate, **−16.5 %** c=4 wall, **−35.3 %** turn-2 wall, +7 % prefill | — |
+
+* **128k is the serving profile, on two slots.** Four concurrent agent sessions holding
+  60k–113k-token prompts are multiplexed over two slots, and the S2 serving gate — non-stream
+  `tool_calls`, streaming tool-call assembly, multi-turn `tool` role round-trip, c=4, code/JSON
+  quality, container compat — is **PASS** with 0 Xid. Strata is a separate engine behind an
+  OpenAI-compatible server on :8140; `llama-swap` proxies to it.
+* **`--parallel 2` is where the win comes from.** Expert dedup only engages from eight rows up, so
+  four slots fetched the same experts four times; the mixers state arena also scales with slot count
+  (1236.5 → 370.8 MiB), and the ~866 MiB that frees becomes expert weights, 84.5 → **96.1 %** on the
+  card. Against the stock 4-slot layout, c=4 went 12.4 → 14.8 tok/s aggregate and 82.8 → 69.1 s
+  wall.
+* **`--parallel 1` is not an option on this host — it OOMs.** With one slot the RAM budget the
+  engine derives after placement grows enough that it stops leaning on lazy `mmap` and maps the
+  10.7 GiB PLE table into host RAM; on a **15.6 GiB / 0 B swap** box the kernel kills it before it
+  reports ready (`anon-rss` 1.4 GiB, `file-rss` 6.8 GiB). Two slots is the floor here, not a
+  preference.
+* **`STRATA_NV_Q4_EXACT=1` is the half of the q4-BW path that ships.** `STRATA_NV_Q4=1` alone (FAST)
+  is ~10 % more prefill but leaves 325 MiB NVML free at c=4 — under the 400 MiB floor a full
+  131072-token request needs — and its greedy output diverges from the stock engine, which would
+  make every number in this repo incomparable. EXACT stays bit-identical and still delivers +7 %
+  prefill, +19.7 % c=4 aggregate and 423 MiB of headroom.
+* **The tuning below the flags was two values**, both in the Strata run config: `--kv q4_0` and
+  `--vision-reserve-mib 380`. The second one is the real lever — the expert floor is
+  `640 + reserve`, so 380 leaves 1020 MiB free of experts instead of 1777. `--vram-reserve-mib`,
+  `--expert-frac` and `--expert-order` are accepted and ignored by this build.
+* **MTP is off, deliberately.** `--mtp` loads the drafter but `drafts_offered` stayed **0** at
+  temperature 0.7 and at 0; its 2159 MiB reserve cost 21 points of experts and 8–18 tok/s of decode.
+* **`skynet-keepalive.timer`** (user unit, every 5 min) reads `/running` and, only when nothing is
+  loaded — e.g. after a 1M request expired on `ttl: 300` — sends a 1-token request to reload 128k.
+* **1M is the long-context fallback.** Still the llama.cpp fork, `-ub 16 --no-op-offload
+  --moe-cache-mib 448` — the 1M KV cache is ~9448 MiB, so there is nothing left to trade.
+* **`--ple-cache-mib` is not used.** Above 512 MiB the fork refuses to allocate the cache and
+  silently disables it; where it does allocate (128/512 MiB) concurrency-4 decode drops ~40 %.
+  Details and the numbers in
+  [`benchmarks/results.md` §9.4](benchmarks/results.md).
+* **The PLE table is the `engram-IQ4_NL` variant** (10.7 GiB), not the 38.15 GiB BF16 n-gram table
+  the older sections below were measured with. It is 3.6× smaller on disk and 32 % faster on
+  single-stream decode.
+* **Metrics have to survive a swap.** The engine's own `/metrics` vanish whenever `llama-swap`
+  unloads the profile, so the scrape target is
+  `/upstream/qwen4-gsq-128k/metrics/prometheus` on the gateway (`skynet:9800`): it proxies to
+  whichever upstream currently serves that model and returns the `llamacpp:*` counters. The NVML
+  numbers come from `/usr/bin/nvidia-smi`, replaced by a small ELF shim linked against
+  `libnvidia-ml.so.1` because the packaged stub returned nothing for `--query-gpu=memory.free`.
+
+Both profiles are served by one `llama-swap` on `:11434`; the exact live configuration is
+[`config/llama-swap.yaml`](config/llama-swap.yaml), and the tuned Strata run config it points at is
+mirrored as [`config/strata-compact-128k.json`](config/strata-compact-128k.json). Full tables:
+[`benchmarks/results.md` §9](benchmarks/results.md), with the 99 % tuning and the real 1M test in
+[§9.10](benchmarks/results.md) and the wave-6 multi-session comparison in
+[§9.11](benchmarks/results.md).
+
+---
+
 **Running this on your own card?** Read [Prerequisites and required files](#prerequisites-and-required-files),
 then [Step-by-step setup](#step-by-step-setup-guide), then size your own profiles with
 [Adapting to your own hardware](#adapting-to-your-own-hardware-sizing-formula). Everything measured
@@ -33,7 +104,7 @@ context and thread count, so an 8 GB, 16 GB or 24 GB card lands on its own numbe
 | RAM | **15 GB DDR5**, **57.9 GB/s** measured sequential read |
 | Model | **Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS** (internal tag `qwen4exp`), MoE, 3B active |
 | Main GGUF | 14.47 GiB, `IQ3_XXS` for the expert tensors (984 scattered `IQ2/IQ3` GEMVs per token) |
-| PLE table | 38.15 GiB **BF16 n-gram / per-layer-embedding** table, `--ple`, mapped from disk |
+| PLE table | **10.7 GiB `engram-IQ4_NL`** per-layer-embedding table, `--ple`, mapped from disk (the earlier measurements used the 38.15 GiB BF16 n-gram table) |
 | Vision | BF16 `mmproj`, `--no-mmproj-offload` (host side) |
 | KV cache | **`q4_0` for both K and V** (`-ctk q4_0 -ctv q4_0`), 8.9 KiB/token |
 | Runtime | custom `llama.cpp` build `88a9a4c`, tag `sm86-znver4` (CUDA sm_86, AVX-512 Zen 4), `mmap` + lazy mmap on |
@@ -59,12 +130,14 @@ into yours.
 |---|---|---|---|
 | GPU | 8 GB NVIDIA, `sm_70` or newer | 12 GB RTX 3060, `sm_86` | holds the KV cache, the MoE expert cache and the dense weights at once |
 | CPU | 8 threads with AVX2 | 8 vCPU Zen 4, AVX-512 | the ~984 host-resident expert `GEMV`s per token are issued here; this is the hard ceiling |
-| RAM | 16 GB | 15 GB DDR5 | the 38.15 GiB PLE table is `mmap`ed and faulted from disk every token |
+| RAM | 16 GB | 15 GB DDR5 | the PLE table is `mmap`ed and faulted from disk every token (10.7 GiB deployed, 38.15 GiB for the BF16 variant) |
 | Disk | ~60 GB free on SSD | NVMe | the PLE is read in fine-grained random faults, not sequentially |
 
-Disk arithmetic: main GGUF 14.47 GiB + PLE 38.15 GiB + an optional BF16 `mmproj` of a few GiB
-→ plan on ~60 GB free, 55 GB is the bare floor without vision. A SATA SSD works but the PLE page
-faults become visible in TTFT; spinning rust makes the model effectively unusable.
+Disk arithmetic: main GGUF 14.47 GiB + PLE **10.7 GiB** (`engram-IQ4_NL`; the BF16 n-gram variant is
+38.15 GiB) + an optional BF16 `mmproj` of a few GiB → plan on ~30 GB free with the engram table,
+~60 GB with the BF16 one. Keep it on the **local SSD** (`/models-cache` in the shipped config),
+never on a network mount. A SATA SSD works but the PLE page faults become visible in TTFT; spinning
+rust makes the model effectively unusable.
 
 RAM is the resource people underestimate. 16 GB is the floor — as the first tokens fault 38 GiB of
 PLE table through the page cache, a small-RAM host spends its time evicting instead of decoding.
@@ -86,7 +159,7 @@ on:
 
 | Flag | Purpose |
 |---|---|
-| `--ple <file>` | load the n-gram / per-layer-embedding table (the 38.15 GiB shard) |
+| `--ple <file>` | load the n-gram / per-layer-embedding table (10.7 GiB `engram-IQ4_NL`, or the 38.15 GiB BF16 shard) |
 | `-lzm on` / `-lm mmap` | lazy `mmap` load mode; without it the PLE is not paged on demand |
 | `--moe-cache-mib N` | dynamic LRU MoE expert cache in VRAM — the core optimisation of this repo |
 | `--moe-cache-cpu-share F` | split that cache between VRAM and host RAM (measured worse, see below) |
@@ -101,17 +174,29 @@ here. Build with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<your sm, e.g. 86>`,
 architecture flags to your actual ISA (`-DGGML_NATIVE=ON` or an explicit `-march=`) — the measured
 build is Zen 4 / AVX-512, and the expert `GEMV` path is hand-vectorised, so this is not cosmetic.
 
-### The three model files
+### The model files
 
-All three live in one directory, `/models/qwen4-gsq-rco/` in the shipped config:
+All three live in one directory, `/models-cache/qwen4-gsq-rco/` in the shipped config:
 
 ```
-/models/qwen4-gsq-rco/
+/models-cache/qwen4-gsq-rco/
 ├── Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf   14.47 GiB total — required
 ├── Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf   shard 2 of the same model — required
-├── ngram/Qwen4-35B-A3B-ngram-BF16.gguf                 38.15 GiB PLE table, `--ple` — required
+├── engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file        10.7 GiB PLE table, `--ple` — deployed
+├── ngram/Qwen4-35B-A3B-ngram-BF16.gguf                 38.15 GiB PLE table, `--ple` — alternative
 └── mmproj-Qwen4-35B-A3B-BF16.gguf                      vision projector — optional
 ```
+
+`/models-cache` is the **local SSD**, not a network mount: the PLE table is faulted in fine-grained
+random accesses during decode, and serving it over NFS turns every lookup into a network round trip.
+On the reference host it is `/home/vicio/models-cache` on `/dev/sda1`, bind-mounted into the
+container as `/models-cache`. A separate NFS mount (`/models`) is kept for bulk storage only and is
+deliberately not referenced by any command here.
+
+Two PLE variants exist and only one is needed: the deployed **`engram-IQ4_NL`** (10.7 GiB) and the
+older BF16 n-gram table (38.15 GiB). The engram variant is what the 2026-12-09 measurements used —
+see [`benchmarks/results.md` §9.3](benchmarks/results.md) for why it is both smaller and faster.
+Numbers in sections 1–7 below were measured against the 38.15 GiB BF16 table.
 
 * **Main model** — `-m` points at shard 1; if your copy is a single `.gguf`, point `-m` at that
   instead. `IQ3_XXS` for the expert tensors is what keeps 35B useful on 8–24 GB.
@@ -125,9 +210,11 @@ All three live in one directory, `/models/qwen4-gsq-rco/` in the shipped config:
 
 ### Orchestration: `llama-swap` or plain `llama-server`
 
-Both work. `llama-swap` is what the three-profile setup uses so a single OpenAI-compatible endpoint
-can serve 256k, 512k and 1M by model name, loading and evicting profiles on demand. It is **not**
-required: each profile below is a complete standalone `llama-server` command you can run directly.
+Both work. `llama-swap` is what the deployed setup uses so a single OpenAI-compatible endpoint can
+serve `qwen4-gsq-128k` (2 slots) and `qwen4-gsq-1m` by model name, loading and evicting profiles on
+demand; the three-context layout in the tables below (256k / 512k / 1M) is served by the same
+mechanism with the older profile set. It is **not** required: each profile below is a complete
+standalone `llama-server` command you can run directly.
 Drop `llama-swap` if you only ever want one context size.
 
 ---
@@ -140,17 +227,17 @@ shell.
 ### Step 1 — Place the GGUF shards
 
 ```bash
-QT=/models/qwen4-gsq-rco          # <- your directory
+QT=/models-cache/qwen4-gsq-rco          # <- your directory
 ls -lh "$QT"
-# expect: main shard(s) ~14.47 GiB total, ngram/…-BF16.gguf 38.15 GiB, optional mmproj
+# expect: main shard(s) ~14.47 GiB total, engram/…-IQ4_NL.gguf_file 10.7 GiB, optional mmproj
 ```
 
 Export the paths you will reuse everywhere:
 
 ```bash
-BIN=/opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server         # <- your fork build
+BIN=/opt/llama/llama-cpp-qwen4-opt-sm86-znver4/llama-server         # <- your fork build
 M="$QT/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
-PLE="$QT/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+PLE="$QT/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"      # deployed; ngram/…-BF16.gguf also works
 MMPROJ="$QT/mmproj-Qwen4-35B-A3B-BF16.gguf"                 # omit if you skip vision
 
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
@@ -190,13 +277,13 @@ that two profiles never co-reside; with one card and `ttl: 0` they rarely matter
 ### Step 4 — Verify and smoke-test
 
 ```bash
-# standalone listens on 8126/8127/8128; llama-swap on 8080
+# standalone listens on 8126/8127/8128 (128k Strata on 8140); llama-swap on 8080
 curl -s http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
-# qwen4-gsq-256k  qwen4-gsq-512k  qwen4-gsq-1m
+# qwen4-gsq-128k  qwen4-gsq-1m
 
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-256k","messages":[{"role":"user","content":"Reply with the single word: ready"}],"max_tokens":16,"temperature":0}' \
+  -d '{"model":"qwen4-128k","messages":[{"role":"user","content":"Reply with the single word: ready"}],"max_tokens":16,"temperature":0}' \
   | jq -r '.choices[0].message.content'
 
 nvidia-smi --query-gpu=memory.used,memory.free --format=csv
@@ -582,10 +669,10 @@ Then pick the draft length by sampling, not by greed:
 All three assume:
 
 ```
-BIN=/opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
-M=/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-PLE=/models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-MMPROJ=/models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
+BIN=/opt/llama/llama-cpp-qwen4-opt-sm86-znver4/llama-server
+M=/models-cache/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+PLE=/models-cache/qwen4-gsq-rco/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+MMPROJ=/models-cache/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
 ```
 
 `BIN` is this machine's build of the fork; use yours. `--moe-cache-mib` is the only value that
@@ -651,18 +738,20 @@ next long prompt will OOM the context allocation.
 
 ## `llama-swap` usage
 
-[`config/llama-swap.yaml`](config/llama-swap.yaml) is a drop-in with all three profiles,
-`qwen4-gsq-256k` preloaded at startup and capacity routing on a single 12200 MiB pool:
+[`config/llama-swap.yaml`](config/llama-swap.yaml) is a drop-in with the two deployed profiles,
+`qwen4-gsq-128k` preloaded at startup and capacity routing on a single 12200 MiB pool:
 
 ```bash
 llama-swap --config config/llama-swap.yaml --listen 127.0.0.1:8080
 curl -s http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
-# qwen4-gsq-256k  qwen4-gsq-512k  qwen4-gsq-1m
+# qwen4-gsq-128k  qwen4-gsq-1m
 ```
 
-The API is OpenAI-compatible, so you just pick the profile by model name — `qwen4-256k`,
-`qwen4-512k`, `qwen4-1m` and the `qwen4-gsq-rco*` aliases all resolve. `ttl: 0` keeps a loaded
-profile resident until eviction; `evict_cost: 150` makes the fast profile the last to be evicted.
+The API is OpenAI-compatible, so you just pick the profile by model name — `qwen4-128k`,
+`qwen4-1m` and the `qwen4-strata-128k` / `qwen4-gsq-rco*` aliases all resolve. `ttl: 0` on the 128k
+profile keeps it resident until eviction; `evict_cost: 150` makes the fast profile the last to be
+evicted. The three-context profile set (256k / 512k / 1M) in the tables below is the previous
+layout; see [Deployed MVP](#deployed-mvp-verified-2026-12-11-wave-6).
 
 ### Live swap behaviour (measured)
 

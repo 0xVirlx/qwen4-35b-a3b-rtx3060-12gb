@@ -1,23 +1,60 @@
-# llama-swap configuration for Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS on a single RTX 3060 12 GB.
+# llama-swap configuration — verified in production on 2026-12-11 (wave 6).
 #
-# Three context profiles tuned against a 12 GB card and an 8-vCPU Zen 4 guest:
-#   qwen4-gsq-256k  84.9 tok/s greedy, ~202 tok/s prefill  (MTP draft, 5800 MiB MoE cache)
-#   qwen4-gsq-512k  67.0 tok/s greedy, ~250 tok/s prefill  (op-offload, 4600 MiB MoE cache)
-#   qwen4-gsq-1m    39.9 tok/s greedy                      (uBatch 16, 448 MiB MoE cache)
+# This is the configuration that was live on the reference machine at the end of the
+# 2026-12-11 experiment (see benchmarks/results.md, section 9.11). It is a two-profile
+# layout, not the earlier three-context one:
 #
-# Adjust every path to your own layout before running. The binary is a custom llama.cpp
-# build (tag sm86-znver4, commit 88a9a4c): CUDA sm_86 + AVX-512 for Zen 4.
+#   qwen4-gsq-128k   2 slots x 131072 ctx, served by Strata v0.2.29 (engine 0.1.78-kvfix,
+#                    built -DQ4LITE_BW_Q4=ON), preloaded at startup, ttl 0,
+#                    96.0-96.1 % of the expert bytes on the card (9830-9838 of 10240),
+#                    908 tok/s prefill at a 12.3k prompt, ~62 tok/s decode single-stream and
+#                    14.8 tok/s aggregate over four concurrent streams,
+#                    423 MiB NVML free at c=4 (results.md 9.11)
+#   qwen4-gsq-1m     1 slot x 1048576 ctx, served by the llama.cpp qwen4 fork
+#                    -ub 16 --no-op-offload --moe-cache-mib 448, loads in ~52 s
+#
+# The 128k profile is pinned resident by `skynet-keepalive.timer` (user unit, every 5 min):
+# it reads /running and only when nothing is loaded sends a 1-token request, so a 1M request
+# that expired on ttl does not leave the serving profile cold.
+#
+# ---------------------------------------------------------------------------------
+# Paths: container view vs. host view
+# ---------------------------------------------------------------------------------
+# llama-swap runs in the `llama-swap` container (image `llama-swap-cuda124`) and every
+# path below is the path *inside* that container. The bind mounts are:
+#
+#   host /home/vicio/llama/llama-swap-config -> /config
+#   host /home/vicio/llama/logs              -> /logs
+#   host /home/vicio/llama/bin               -> /opt/llama
+#   host /home/vicio/models-cache            -> /models-cache
+#   host /mnt/models                         -> /models          (NFS, 5.2 TB)
+#
+# `/models-cache` is the **local SSD** (/dev/sda1, 158 GB on the reference host), not
+# the NFS mount. Model weights and the PLE/engram table must stay on the local SSD:
+# the PLE table is faulted in fine-grained random accesses during decode, and reading
+# it over NFS turns every lookup into a network round trip. `/models` (NFS) is kept
+# mounted for bulk storage only and is deliberately not referenced below.
+#
+#   host /home/vicio/models-cache/qwen4-strata/  -> /models-cache/qwen4-strata/   (Strata 128k)
+#   host /home/vicio/models-cache/qwen4-gsq-rco/ -> /models-cache/qwen4-gsq-rco/  (llama.cpp 1M)
+#
+# The llama.cpp binary is the fork build `llama-cpp-qwen4-opt-sm86-znver4` (CUDA sm_86 +
+# AVX-512 Zen 4). Note the `-opt-` in the directory name; there are older sibling builds
+# in /opt/llama (`llama-cpp-qwen4-sm86-znver4`, `llama-cpp-custom-sm86-znver4`,
+# `llama-cpp-p4c-*`) and pointing LD_LIBRARY_PATH at the wrong one is a silent-no-op
+# failure mode, because the flags are accepted but the tuned kernels are not used.
 
-listen: 127.0.0.1:8080
+listen: :8080
 healthCheckTimeout: 600
 logLevel: info
 logToStdout: proxy,http
 
-# Metrics DB (optional; useful to compare profiles over time)
+# Metrics DB (optional; inside the container, so it lands in host llama/logs)
 store:
-  path: /models/logs/llama-swap-metrics.sqlite
+  path: /logs/llama-swap-metrics.sqlite
 
-# One GPU, 12288 MiB total. Leave ~90 MiB for ECC/driver overhead and route on the rest.
+# One GPU, 12288 MiB total. The pool is what the capacity router may hand out; the two
+# profiles are mutually exclusive in practice (128k uses ~11.6 GB, 1M uses ~12.2 GB).
 routing:
   router:
     use: capacity
@@ -28,75 +65,83 @@ routing:
 
 hooks:
   on_startup:
-    preload:
-      - qwen4-gsq-256k          # fastest profile answers first request without a load
+    # The 2-slot 128k profile is the resident one: it answers the first request without
+    # paying a model load, and it is the profile the gateway routes by default.
+    preload: [qwen4-gsq-128k]
 
 models:
 
-  # ---------------------------------------------------------------- 256k, fastest
-  qwen4-gsq-256k:
-    useModelName: qwen4-gsq-256k
+  # ------------------------------------------------------------------ 128k, 2 slots, Strata
+  # Strata v0.2.29 wraps its own engine (`strata-q4-lite` 0.1.78-kvfix, built with
+  # -DQ4LITE_BW_Q4=ON) behind an OpenAI-compatible server on :8140. llama-swap proxies to
+  # it; it does not launch llama.cpp at all for this profile.
+  #
+  # Measured (results.md 9.11): prefill 908 tok/s at a 12.3k prompt, decode ~62 tok/s
+  # single-stream, 14.8 tok/s aggregate over four concurrent streams, 4/4 requests. Tools
+  # work in both stream and non-stream modes, and multi-turn `tool` role messages round-trip
+  # correctly.
+  #
+  # `--parallel 2` is the wave-6 change (was 4). Two slots shrink the mixers state arena from
+  # 1236.5 MiB to 370.8 MiB, and that room becomes expert weights: 96.1 % of the expert bytes
+  # on the card (9838 of 10240) instead of 84.5 % (8650). Four concurrent requests still fit —
+  # they are multiplexed over two slots, and the c=4 numbers above are measured that way.
+  # `--parallel 1` is NOT usable here: with one slot the engine stops keeping the 10.7 GiB PLE
+  # table on the drive and maps it into host RAM, and the 15.6 GiB / 0-swap host OOM-kills it
+  # before it reports ready.
+  #
+  # The two STRATA_NV_Q4* vars switch the engine to its native-q4 BW_Q4 path; it logs
+  # `STRATA_NV_Q4/STRATA_BW_Q4=1 active (EXACT mode)` at startup. FAST alone
+  # (`STRATA_NV_Q4=1`) is a further ~10 % prefill but leaves 325 MiB NVML free at c=4, under
+  # the 400 MiB floor this host holds; EXACT also sets `STRATA_NV_Q4_EXACT=1`, keeps greedy
+  # output bit-identical to the stock engine, and still gives +7 % prefill / +19.7 % c=4
+  # aggregate / -16.5 % c=4 wall / -35.3 % turn-2 wall over 4 slots, with 423 MiB free.
+  #
+  # The rest of the tuning lives in the Strata run config, mirrored in this repo as
+  # config/strata-compact-128k.json:
+  #   --kv q4_0                 0.70 GiB of KV at 131072 instead of 1.00 GiB (k8v4)
+  #   --vision-reserve-mib 380  floor = 640 + 380 = 1020 MiB kept free of experts
+  #
+  # Deliberately absent on this build: `conversation_cache`, `--suffix-draft` and `--dflash2`.
+  # The launcher drops the first two (`qwen4_kind.strata_engine_args` is an allowlist) and
+  # `--conversation-cache-mib` is ignored on `q4-lite`; DFlash2 rejects `--parallel > 1` and
+  # needs 0.72-0.89 GiB of VRAM this profile does not have.
+  qwen4-gsq-128k:
+    # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap
+    # rewrites it to this.
+    useModelName: qwen4-35b-a3b-compact
     aliases:
-      - qwen4-256k
-      - qwen4-gsq-rco-256k
-    ttl: 0                      # stay resident until eviction
+      - qwen4-128k
+      - qwen4-strata-128k
+      - qwen4-gsq-rco-128k
+    ttl: 0                      # resident: never evicted on a timer
     evict_cost: 150             # highest cost => last to be evicted
     capacities:
       gpu0: 12000
     disableKeepAlives: true
     compat:
       ignoreWebsockets: true
+    checkEndpoint: /health
     env:
-      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-sm86-znver4
+      - HOME=/tmp
+      - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
+      - STRATA_ENGINE_BACKEND=cuda
+      - STRATA_NV_Q4=1
+      - STRATA_NV_Q4_EXACT=1
     cmd: >-
-      /opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
-      -m /models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-      --ple /models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-      --mmproj /models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
-      --no-mmproj-offload
-      -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
-      -ngl 99 --n-cpu-moe 40 -c 262144 -fa on --jinja -np 1
-      -ctk q4_0 -ctv q4_0 -b 2048 -ub 64 -t 7
-      --op-offload --moe-cache-mib 5800
-      --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 1
-      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
-      --presence-penalty 0.0 --repeat-penalty 1.0
-      --metrics --alias qwen4-gsq-256k --host 127.0.0.1 --port 8126
-    proxy: http://127.0.0.1:8126
+      /opt/llama/strata-v0.2.29/control/bin/strata
+      serve
+      --profile /opt/llama/strata-v0.2.29/config/compact-128k.container.json
+      --engine strata
+      --host 127.0.0.1
+      --port 8140
+      --parallel 2
+    proxy: http://127.0.0.1:8140
 
-  # ---------------------------------------------------------------- 512k, balanced
-  qwen4-gsq-512k:
-    useModelName: qwen4-gsq-512k
-    aliases:
-      - qwen4-512k
-      - qwen4-gsq-rco-512k
-    ttl: 0
-    evict_cost: 150
-    capacities:
-      gpu0: 12000
-    disableKeepAlives: true
-    compat:
-      ignoreWebsockets: true
-    env:
-      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-sm86-znver4
-    cmd: >-
-      /opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
-      -m /models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-      --ple /models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-      --mmproj /models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
-      --no-mmproj-offload
-      -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
-      -ngl 99 --n-cpu-moe 40 -c 524288 -fa on --jinja -np 1
-      -ctk q4_0 -ctv q4_0 -b 2048 -ub 128 -t 7
-      --op-offload --moe-cache-mib 4600
-      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
-      --presence-penalty 0.0 --repeat-penalty 1.0
-      --metrics --alias qwen4-gsq-512k --host 127.0.0.1 --port 8127
-    proxy: http://127.0.0.1:8127
-
-  # ---------------------------------------------------------------- 1M, full context
-  # Note: --no-op-offload and -ub 16 are deliberate. At 1M the q4_0 KV cache is 9448 MiB,
-  # so the ~268 MiB freed here is worth more as MoE cache than as prefill throughput.
+  # ------------------------------------------------------------------ 1M, full context, llama.cpp
+  # The profile above cannot do 1M, so the long-context path stays on the llama.cpp fork.
+  # At 1M the q4_0 KV cache alone is ~9448 MiB, which is why this profile runs
+  # `-ub 16 --no-op-offload`: the ~268 MiB that buys goes into --moe-cache-mib 448
+  # instead of prefill throughput. Measured ~51.9 s to load and ~65-99 MiB free.
   qwen4-gsq-1m:
     useModelName: qwen4-gsq-1m
     aliases:
@@ -104,7 +149,7 @@ models:
       - qwen4-gsq-rco
       - qwen4-gsq
       - qwen4-gsq-rco-1m
-    ttl: 0
+    ttl: 300                    # not resident; evicts 5 min after the last request
     evict_cost: 150
     capacities:
       gpu0: 12000
@@ -112,12 +157,12 @@ models:
     compat:
       ignoreWebsockets: true
     env:
-      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-sm86-znver4
+      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-opt-sm86-znver4
     cmd: >-
-      /opt/llama/llama-cpp-qwen4-sm86-znver4/llama-server
-      -m /models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-      --ple /models/qwen4-gsq-rco/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-      --mmproj /models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
+      /opt/llama/llama-cpp-qwen4-opt-sm86-znver4/llama-server
+      -m /models-cache/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      --ple /models-cache/qwen4-gsq-rco/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+      --mmproj /models-cache/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
       --no-mmproj-offload
       -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
       -ngl 99 --n-cpu-moe 40 -c 1048576 -fa on --jinja -np 1
