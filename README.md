@@ -16,52 +16,62 @@ spends that budget differently, and the numbers above are what each choice was w
 
 ---
 
-## Deployed MVP (verified 2026-12-11, wave 6)
+## Deployed MVP (verified 2026-12-12, wave 7)
 
 The three profiles above are the tuning record. What is actually deployed today is **two profiles**,
-because a 2-slot 128k serving profile replaced both 256k and 512k:
+because a single-slot **256k** serving profile with speculative decoding replaced both 256k and 512k:
 
 | | `qwen4-gsq-128k` | `qwen4-gsq-1m` |
 |---|---|---|
-| Engine | **Strata v0.2.29**, engine `strata-q4-lite` **0.1.78-kvfix** (`-DQ4LITE_BW_Q4=ON`) with `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1` | llama.cpp fork `llama-cpp-qwen4-opt-sm86-znver4` |
-| Context | **2 slots × 131072** (`--parallel 2`) | 1048576, 1 slot |
-| Resident | yes — `ttl: 0`, preloaded at startup, re-armed by `skynet-keepalive.timer` | no — `ttl: 300`, ~52 s to load |
-| Experts in VRAM | **96.0–96.1 %** of the expert bytes (9830–9838 of 10240; 84.5 % / 8650 at `--parallel 4`) | not placed by Strata |
-| Mixers arena | **370.8 MiB** at 2 slots (was 1236.5 MiB at 4) | — |
-| Decode | **~61.7–63.1 tok/s** single-stream, **14.8 tok/s** aggregate at c=4 (four streams over two slots) | ~6–13 tok/s |
-| Prefill | **~908 tok/s** at a 12.3k prompt, 953 at a 4k code-edit prompt | ~31 tok/s warm |
-| KV cache | **`q4_0`**, 0.70 GiB at 131072 tokens (was 1.00 GiB with `k8v4`) | `q4_0`, ~9448 MiB at 1M |
-| VRAM free under load | **423 MiB** (NVML minimum at c=4; the older 4-slot layout held 933 MiB) | ~65–99 MiB |
-| vs. `--parallel 4` | **+19.7 %** c=4 aggregate, **−16.5 %** c=4 wall, **−35.3 %** turn-2 wall, +7 % prefill | — |
+| Engine | **Strata v0.2.29**, engine `strata-q4-lite` **0.1.78**, wave-7 build `7db50583`, DFlash2 on | llama.cpp fork `llama-cpp-wave7-sm86-znver4` (build 13212, `a60d83242`) |
+| Context | **262144**, 1 slot (`--parallel 1`) | 1048576, 1 slot |
+| Resident | yes — `ttl: 0`, preloaded at startup, re-armed by `skynet-keepalive.timer` | no — `ttl: 300` |
+| Experts in VRAM | **95.7 %** of the expert bytes (7884 of 8189 MiB) | not placed by Strata |
+| Speculative decoding | **DFlash2**, `q4_0-selq4` pack, `--spec 6 --draft-conf 0.60`, **65 %** draft acceptance | none |
+| Decode | **104.6 tok/s** @ 2k, **87.6** @ 62k, **76.3** @ 117k, **57.4** @ 235k | ~6–13 tok/s |
+| Prefill | **938–1061 tok/s** across the ladder | ~31 tok/s warm |
+| KV cache | **`q4_0`**, 1.74 GiB at 262144 tokens | `q4_0`, ~9448 MiB at 1M |
+| VRAM free under load | **295–319 MiB** (NVML minimum, including a real vision call) | ~65–99 MiB |
+| Vision | **real multimodal** — 400×200 PNG read back as `Red / Blue / 3060` | `mmproj`, `--no-mmproj-offload` (host side) |
 
-* **128k is the serving profile, on two slots.** Four concurrent agent sessions holding
-  60k–113k-token prompts are multiplexed over two slots, and the S2 serving gate — non-stream
-  `tool_calls`, streaming tool-call assembly, multi-turn `tool` role round-trip, c=4, code/JSON
-  quality, container compat — is **PASS** with 0 Xid. Strata is a separate engine behind an
-  OpenAI-compatible server on :8140; `llama-swap` proxies to it.
-* **`--parallel 2` is where the win comes from.** Expert dedup only engages from eight rows up, so
-  four slots fetched the same experts four times; the mixers state arena also scales with slot count
-  (1236.5 → 370.8 MiB), and the ~866 MiB that frees becomes expert weights, 84.5 → **96.1 %** on the
-  card. Against the stock 4-slot layout, c=4 went 12.4 → 14.8 tok/s aggregate and 82.8 → 69.1 s
-  wall.
-* **`--parallel 1` is not an option on this host — it OOMs.** With one slot the RAM budget the
-  engine derives after placement grows enough that it stops leaning on lazy `mmap` and maps the
-  10.7 GiB PLE table into host RAM; on a **15.6 GiB / 0 B swap** box the kernel kills it before it
-  reports ready (`anon-rss` 1.4 GiB, `file-rss` 6.8 GiB). Two slots is the floor here, not a
-  preference.
-* **`STRATA_NV_Q4_EXACT=1` is the half of the q4-BW path that ships.** `STRATA_NV_Q4=1` alone (FAST)
-  is ~10 % more prefill but leaves 325 MiB NVML free at c=4 — under the 400 MiB floor a full
-  131072-token request needs — and its greedy output diverges from the stock engine, which would
-  make every number in this repo incomparable. EXACT stays bit-identical and still delivers +7 %
-  prefill, +19.7 % c=4 aggregate and 423 MiB of headroom.
-* **The tuning below the flags was two values**, both in the Strata run config: `--kv q4_0` and
-  `--vision-reserve-mib 380`. The second one is the real lever — the expert floor is
-  `640 + reserve`, so 380 leaves 1020 MiB free of experts instead of 1777. `--vram-reserve-mib`,
-  `--expert-frac` and `--expert-order` are accepted and ignored by this build.
+* **256k fits on the 3060 in a single slot, at 104.6 tok/s.** Wave 6 could not use one slot: with a
+  single slot the engine stopped declining and mapped the 10.7 GiB PLE table into host RAM, and a
+  15.6 GiB / 0-swap host was OOM-killed before it reported ready. `--ram-reserve-mib 8192` keeps the
+  table on the drive (`PLE table: stays on the drive`), which unlocks `--parallel 1` — the
+  precondition for DFlash2 — and turns one slot's mixers arena into expert weights.
+* **FAST (not EXACT) is the shipped mode, and it is worth +58 %.** `STRATA_NV_Q4=1` stays;
+  `STRATA_NV_Q4_EXACT=1` is off. On sm_86 the exact path disables **both** `win_tc_on` — the
+  m16n8k32 Tensor Cores the DFlash2 verify pass runs on — and `lru_on`, the VRAM LRU that keeps the
+  ~4 % host experts hot. That is 66.2 tok/s at 2k in EXACT against **104.6** measured in FAST, and
+  it costs expert placement too (90.1 % vs **95.7 %** on the card). Quality does not suffer: the
+  objective battery scores **7/8 in FAST against 6/8 in EXACT**.
+* **`--vision-reserve-mib 768` is the 256k vision floor.** The wave-6 value of 380 MiB OOMs the card
+  inside `gdn_run(conv)` at 262144; 640 passes with only 187 MiB left, so 768 is what survives a
+  picture plus a long prompt.
+* **The quality scorecard is objective, not impressionistic.** `7/8` hard battery (combinatorics
+  miss, the other seven executed and compared), `5/6` coding `pass@1` (`glob_matcher` matched
+  `*.py` against `main.pyc`; the other five pass their hidden tests), `4/4` on the S2 tool-calling
+  contract (non-stream calls, streamed delta reassembly, `tool` role round-trip, `json_schema`),
+  **needle PASS at 100k and at 200k**, and the **real vision** gate above. `0 Xid`, `0 OOM` across
+  the whole wave.
+* **Pruning the experts is not a shortcut.** A REAP-128 build — 50 % of the experts, **4.37 bpw**,
+  i.e. *more* bits per weight than the shipped IQ3_XXS — measures **13.66 ± 0.47 WikiText-2 PPL
+  against 6.18 ± 0.18**, a factor of **2.21×**, and coding collapses to 3/6 at 128k and 2/6 at 256k.
+  The bits freed by pruning do not buy back the capacity: 256 QAT experts win even at true 4-bit.
+* **Three environment fixes are load-bearing.** `STRATA_INSTALL_DIR=/tmp/strata-install` (the control
+  plane resolves its data folder through the install root, and `/opt/llama` is read-only, so without
+  it the DFlash2 planner dies in `tuned_path(None)`); `LD_LIBRARY_PATH=/opt/llama/strata-wave7:
+  /opt/llama/strata-v0.2.29-kvfix` (the wave-7 engine links `libcudart.so.12`, which the image does
+  not ship, and the engine's own `--features`/`--info` probes need it or it starts *without the
+  picture reader*); and `HOME=/tmp`.
 * **MTP is off, deliberately.** `--mtp` loads the drafter but `drafts_offered` stayed **0** at
   temperature 0.7 and at 0; its 2159 MiB reserve cost 21 points of experts and 8–18 tok/s of decode.
+  DFlash2 is the drafting path that pays here.
+* **`qwen4-gsq-1m` moved builds.** `llama-cpp-wave7-sm86-znver4` (13212, `a60d83242`, carrying
+  upstream `#34075 + #33695 + #33976`) is the first build where `LLAMA_QWEN4_PLE_CACHE=1` has the
+  code behind it, and it links the CUDA 12 runtime like everything else here.
 * **`skynet-keepalive.timer`** (user unit, every 5 min) reads `/running` and, only when nothing is
-  loaded — e.g. after a 1M request expired on `ttl: 300` — sends a 1-token request to reload 128k.
+  loaded — e.g. after a 1M request expired on `ttl: 300` — sends a 1-token request to reload 256k.
 * **1M is the long-context fallback.** Still the llama.cpp fork, `-ub 16 --no-op-offload
   --moe-cache-mib 448` — the 1M KV cache is ~9448 MiB, so there is nothing left to trade.
 * **`--ple-cache-mib` is not used.** Above 512 MiB the fork refuses to allocate the cache and
@@ -80,10 +90,15 @@ because a 2-slot 128k serving profile replaced both 256k and 512k:
 
 Both profiles are served by one `llama-swap` on `:11434`; the exact live configuration is
 [`config/llama-swap.yaml`](config/llama-swap.yaml), and the tuned Strata run config it points at is
-mirrored as [`config/strata-compact-128k.json`](config/strata-compact-128k.json). Full tables:
+mirrored as [`config/strata-compact-256k-dflash2.json`](config/strata-compact-256k-dflash2.json).
+Every number above is reproducible with the harnesses in this repo:
+[`benchmarks/wave7_shootout.py`](benchmarks/wave7_shootout.py) (speed ladder, needle, coding
+`pass@1`, tool contract), [`benchmarks/quality_battery.py`](benchmarks/quality_battery.py) (the
+eight graded tasks) and [`benchmarks/vision_gate.py`](benchmarks/vision_gate.py) (the real picture
+gate — it draws the 400×200 card in memory, so there is no binary blob to trust). Full tables:
 [`benchmarks/results.md` §9](benchmarks/results.md), with the 99 % tuning and the real 1M test in
-[§9.10](benchmarks/results.md) and the wave-6 multi-session comparison in
-[§9.11](benchmarks/results.md).
+[§9.10](benchmarks/results.md), the wave-6 multi-session comparison in [§9.11](benchmarks/results.md)
+and the wave-7 cutover, scorecard and REAP-128 PPL result in [§9.12](benchmarks/results.md).
 
 ---
 
@@ -748,10 +763,11 @@ curl -s http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
 ```
 
 The API is OpenAI-compatible, so you just pick the profile by model name — `qwen4-128k`,
-`qwen4-1m` and the `qwen4-strata-128k` / `qwen4-gsq-rco*` aliases all resolve. `ttl: 0` on the 128k
-profile keeps it resident until eviction; `evict_cost: 150` makes the fast profile the last to be
-evicted. The three-context profile set (256k / 512k / 1M) in the tables below is the previous
-layout; see [Deployed MVP](#deployed-mvp-verified-2026-12-11-wave-6).
+`qwen4-256k`, `qwen4-wave7`, `qwen4-1m` and the `qwen4-strata-128k` / `qwen4-gsq-rco*` aliases all
+resolve. The `qwen4-gsq-128k` name is kept for compatibility: it serves **262144** tokens, one slot,
+with DFlash2. `ttl: 0` keeps it resident until eviction; `evict_cost: 150` makes the fast profile the
+last to be evicted. The three-context profile set (256k / 512k / 1M) in the tables below is the
+previous layout; see [Deployed MVP](#deployed-mvp-verified-2026-12-12-wave-7).
 
 ### Live swap behaviour (measured)
 
@@ -791,6 +807,14 @@ variants, both computed from the measured VRAM curve above and worth verifying o
   cost at 256k/512k) and reproduces all three shipped cache values to within ~30 MiB. Its 8, 16 and
   24 GB rows are extrapolations and untested.
 * Full tables, including the rejected arms and the OOM cases: [`benchmarks/results.md`](benchmarks/results.md).
+* The wave-7 numbers (§9.12) come from three harnesses that ship in this repo, all of them graded by
+  execution rather than by reading a reply: [`benchmarks/wave7_shootout.py`](benchmarks/wave7_shootout.py)
+  for the speed ladder, needle recall, coding `pass@1` and the tool-calling contract;
+  [`benchmarks/quality_battery.py`](benchmarks/quality_battery.py) for the eight graded tasks; and
+  [`benchmarks/vision_gate.py`](benchmarks/vision_gate.py) for the picture gate. Each has a
+  `--self-check` (or draws its own test image) so you can prove the references are satisfiable
+  before you blame a model. Perplexity was measured with `llama.cpp`'s own `perplexity` on
+  WikiText-2, `n_ctx 512`, 30 chunks, `batch 2048`, `n_seq 4` — identical for both models compared.
 
 ## License
 

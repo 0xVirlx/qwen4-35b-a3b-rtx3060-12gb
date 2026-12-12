@@ -1,20 +1,22 @@
-# llama-swap configuration — verified in production on 2026-12-11 (wave 6).
+# llama-swap configuration — verified in production on 2026-12-12 (wave 7).
 #
 # This is the configuration that was live on the reference machine at the end of the
-# 2026-12-11 experiment (see benchmarks/results.md, section 9.11). It is a two-profile
-# layout, not the earlier three-context one:
+# 2026-12-12 experiment (see benchmarks/results.md, section 9.12). Two profiles:
 #
-#   qwen4-gsq-128k   2 slots x 131072 ctx, served by Strata v0.2.29 (engine 0.1.78-kvfix,
-#                    built -DQ4LITE_BW_Q4=ON), preloaded at startup, ttl 0,
-#                    96.0-96.1 % of the expert bytes on the card (9830-9838 of 10240),
-#                    908 tok/s prefill at a 12.3k prompt, ~62 tok/s decode single-stream and
-#                    14.8 tok/s aggregate over four concurrent streams,
-#                    423 MiB NVML free at c=4 (results.md 9.11)
-#   qwen4-gsq-1m     1 slot x 1048576 ctx, served by the llama.cpp qwen4 fork
-#                    -ub 16 --no-op-offload --moe-cache-mib 448, loads in ~52 s
+#   qwen4-gsq-128k   one slot x 262144 ctx, served by Strata v0.2.29 (engine 0.1.78,
+#                    wave-7 build 7db50583) on the StrategyCompact file with DFlash2
+#                    drafting, preloaded at startup, ttl 0, 95.7 % of the expert bytes
+#                    on the card (7884 of 8189), 938-1061 tok/s prefill, 104.6 tok/s
+#                    decode single-stream at a 2k prompt, 57.4 tok/s at 235k,
+#                    295-319 MiB NVML free across a real vision call (results.md 9.12)
+#   qwen4-gsq-1m     one slot x 1048576 ctx, served by the llama.cpp wave-7 build
+#                    (a60d83242, CUDA 12) with LLAMA_QWEN4_PLE_CACHE=1
 #
-# The 128k profile is pinned resident by `skynet-keepalive.timer` (user unit, every 5 min):
-# it reads /running and only when nothing is loaded sends a 1-token request, so a 1M request
+# The 128k name is kept for compatibility: it now serves 262144 tokens, and the aliases
+# qwen4-gsq-256k / qwen4-256k / qwen4-wave7 point at the same upstream.
+#
+# The profile is pinned resident by `skynet-keepalive.timer` (user unit, every 5 min): it
+# reads /running and only when nothing is loaded sends a 1-token request, so a 1M request
 # that expired on ttl does not leave the serving profile cold.
 #
 # ---------------------------------------------------------------------------------
@@ -35,14 +37,19 @@
 # it over NFS turns every lookup into a network round trip. `/models` (NFS) is kept
 # mounted for bulk storage only and is deliberately not referenced below.
 #
-#   host /home/vicio/models-cache/qwen4-strata/  -> /models-cache/qwen4-strata/   (Strata 128k)
-#   host /home/vicio/models-cache/qwen4-gsq-rco/ -> /models-cache/qwen4-gsq-rco/  (llama.cpp 1M)
+#   host /home/vicio/models-cache/qwen4-strata/     -> /models-cache/qwen4-strata/     (Strata 256k)
+#   host /home/vicio/models-cache/dflash2/          -> /models-cache/dflash2/          (DFlash2 pack)
+#   host /home/vicio/models-cache/qwen4-gsq-rco/    -> /models-cache/qwen4-gsq-rco/    (llama.cpp 1M)
 #
-# The llama.cpp binary is the fork build `llama-cpp-qwen4-opt-sm86-znver4` (CUDA sm_86 +
-# AVX-512 Zen 4). Note the `-opt-` in the directory name; there are older sibling builds
-# in /opt/llama (`llama-cpp-qwen4-sm86-znver4`, `llama-cpp-custom-sm86-znver4`,
-# `llama-cpp-p4c-*`) and pointing LD_LIBRARY_PATH at the wrong one is a silent-no-op
-# failure mode, because the flags are accepted but the tuned kernels are not used.
+# Engine builds under /opt/llama, all CUDA 12 on this host:
+#   strata-wave7/strata-q4-lite            0.1.78, HEAD 7db50583 (the 256k engine)
+#   strata-v0.2.29/control/bin/strata      the launcher/control plane (0.1.78)
+#   strata-v0.2.29-kvfix/                  CUDA 12 runtime + libs the wave-7 engine links
+#   llama-cpp-wave7-sm86-znver4/           llama.cpp build 13212, a60d83242 (the 1M server)
+#
+# Pointing LD_LIBRARY_PATH at the wrong sibling (e.g. `llama-cpp-qwen4-opt-sm86-znver4`,
+# which bundles CUDA 13) is a silent-no-op failure mode: the flags are accepted and the
+# tuned kernels or the picture reader are not loaded.
 
 listen: :8080
 healthCheckTimeout: 600
@@ -54,7 +61,7 @@ store:
   path: /logs/llama-swap-metrics.sqlite
 
 # One GPU, 12288 MiB total. The pool is what the capacity router may hand out; the two
-# profiles are mutually exclusive in practice (128k uses ~11.6 GB, 1M uses ~12.2 GB).
+# profiles are mutually exclusive in practice (256k uses ~12.0 GB, 1M uses ~12.2 GB).
 routing:
   router:
     use: capacity
@@ -65,46 +72,52 @@ routing:
 
 hooks:
   on_startup:
-    # The 2-slot 128k profile is the resident one: it answers the first request without
-    # paying a model load, and it is the profile the gateway routes by default.
+    # The 256k profile is the resident one: it answers the first request without paying
+    # a model load, and it is the profile the gateway routes by default.
     preload: [qwen4-gsq-128k]
 
 models:
 
-  # ------------------------------------------------------------------ 128k, 2 slots, Strata
-  # Strata v0.2.29 wraps its own engine (`strata-q4-lite` 0.1.78-kvfix, built with
-  # -DQ4LITE_BW_Q4=ON) behind an OpenAI-compatible server on :8140. llama-swap proxies to
-  # it; it does not launch llama.cpp at all for this profile.
+  # ------------------------------------------------------------------ 256k, 1 slot, Strata + DFlash2
+  # Strata v0.2.29 wraps its own engine (`strata-q4-lite` 0.1.78, wave-7 build) behind an
+  # OpenAI-compatible server on :8140. llama-swap proxies to it; it does not launch
+  # llama.cpp at all for this profile.
   #
-  # Measured (results.md 9.11): prefill 908 tok/s at a 12.3k prompt, decode ~62 tok/s
-  # single-stream, 14.8 tok/s aggregate over four concurrent streams, 4/4 requests. Tools
-  # work in both stream and non-stream modes, and multi-turn `tool` role messages round-trip
-  # correctly.
+  # The tuning lives in the Strata run config, mirrored in this repo as
+  # config/strata-compact-256k-dflash2.json:
+  #   --max-ctx 262144          the 256k serving window
+  #   --kv q4_0                 1.74 GiB of KV at 262144 (0.10 GiB mapped up front, grows)
+  #   --vision ... --vision-reserve-mib 768
+  #                             floor = 640 + 768 MiB kept free of experts; at 262144 a
+  #                             picture forward ran out of card at 380 ("gdn_run(conv): out
+  #                             of memory") and passed at 640 with only 187 MiB left, so 768
+  #                             is the floor that survives a picture plus a long prompt
+  #                             (min NVML free 315 MiB across the vision call)
+  #   --ram-reserve-mib 8192    keeps the 10.7 GiB PLE table on the drive
+  #                             ("PLE table: stays on the drive"), which is what makes
+  #                             --parallel 1 survivable on a 15.6 GiB / 0-swap host
+  #   DFlash2, pack q4_0-selq4, --spec 6 --draft-conf 0.60
+  #                             the wave-7 drafter: ~65 % draft acceptance on prod traffic
   #
-  # `--parallel 2` is the wave-6 change (was 4). Two slots shrink the mixers state arena from
-  # 1236.5 MiB to 370.8 MiB, and that room becomes expert weights: 96.1 % of the expert bytes
-  # on the card (9838 of 10240) instead of 84.5 % (8650). Four concurrent requests still fit —
-  # they are multiplexed over two slots, and the c=4 numbers above are measured that way.
-  # `--parallel 1` is NOT usable here: with one slot the engine stops keeping the 10.7 GiB PLE
-  # table on the drive and maps it into host RAM, and the 15.6 GiB / 0-swap host OOM-kills it
-  # before it reports ready.
+  # `--parallel 1` is the wave-7 change. Wave 6 could not use one slot: without
+  # --ram-reserve-mib the engine stopped declining and mapped the 10.7 GiB PLE table into
+  # host RAM, and the kernel killed it before it reported ready. With the reserve it stays
+  # on the drive (needs more than the 4.9 GiB of RAM budget left after the experts), the
+  # host stays alive, and one slot turns the mixers arena (242.5 MiB at 1 slot) plus the
+  # freed arena into expert weights: 95.7 % of the expert bytes on the card, 7884 of 8189.
   #
-  # The two STRATA_NV_Q4* vars switch the engine to its native-q4 BW_Q4 path; it logs
-  # `STRATA_NV_Q4/STRATA_BW_Q4=1 active (EXACT mode)` at startup. FAST alone
-  # (`STRATA_NV_Q4=1`) is a further ~10 % prefill but leaves 325 MiB NVML free at c=4, under
-  # the 400 MiB floor this host holds; EXACT also sets `STRATA_NV_Q4_EXACT=1`, keeps greedy
-  # output bit-identical to the stock engine, and still gives +7 % prefill / +19.7 % c=4
-  # aggregate / -16.5 % c=4 wall / -35.3 % turn-2 wall over 4 slots, with 423 MiB free.
-  #
-  # The rest of the tuning lives in the Strata run config, mirrored in this repo as
-  # config/strata-compact-128k.json:
-  #   --kv q4_0                 0.70 GiB of KV at 131072 instead of 1.00 GiB (k8v4)
-  #   --vision-reserve-mib 380  floor = 640 + 380 = 1020 MiB kept free of experts
-  #
-  # Deliberately absent on this build: `conversation_cache`, `--suffix-draft` and `--dflash2`.
-  # The launcher drops the first two (`qwen4_kind.strata_engine_args` is an allowlist) and
-  # `--conversation-cache-mib` is ignored on `q4-lite`; DFlash2 rejects `--parallel > 1` and
-  # needs 0.72-0.89 GiB of VRAM this profile does not have.
+  # FAST, not EXACT. `STRATA_NV_Q4_EXACT=1` is off on this build. On sm_86 the exact path
+  # turns off both `win_tc_on` (the m16n8k32 Tensor Cores the DFlash2 verify runs on) and
+  # `lru_on` (the VRAM LRU that keeps the ~4 % host experts hot), and the plateau is
+  # 66.2 tok/s decode at 2k against 104.6 tok/s measured in FAST mode — the +58 % of
+  # results.md 9.12. Quality is unchanged by the battery (7/8, better than exact's 6/8) and
+  # by the vision gate.
+  # STRATA_INSTALL_DIR: the control resolves its data folder through the install root, and
+  # /opt/llama is mounted read-only, so without this the DFlash2 planner cannot create
+  # /opt/llama/strata-v0.2.29/install and the start dies in tuned_path(None).
+  # LD_LIBRARY_PATH: the wave7 build links libcudart.so.12, which the image does not ship;
+  # the two dirs carry the CUDA 12 runtime (and are what the engine's own --features /
+  # --info probes need, or the control would start it without the picture reader).
   qwen4-gsq-128k:
     # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap
     # rewrites it to this.
@@ -113,6 +126,9 @@ models:
       - qwen4-128k
       - qwen4-strata-128k
       - qwen4-gsq-rco-128k
+      - qwen4-gsq-256k
+      - qwen4-256k
+      - qwen4-wave7
     ttl: 0                      # resident: never evicted on a timer
     evict_cost: 150             # highest cost => last to be evicted
     capacities:
@@ -125,23 +141,31 @@ models:
       - HOME=/tmp
       - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
       - STRATA_ENGINE_BACKEND=cuda
+      - STRATA_INSTALL_DIR=/tmp/strata-install
+      - LD_LIBRARY_PATH=/opt/llama/strata-wave7:/opt/llama/strata-v0.2.29-kvfix
       - STRATA_NV_Q4=1
-      - STRATA_NV_Q4_EXACT=1
     cmd: >-
       /opt/llama/strata-v0.2.29/control/bin/strata
       serve
-      --profile /opt/llama/strata-v0.2.29/config/compact-128k.container.json
+      --profile /opt/llama/strata-v0.2.29/config/compact-256k-dflash2.container.json
       --engine strata
       --host 127.0.0.1
       --port 8140
-      --parallel 2
+      --parallel 1
     proxy: http://127.0.0.1:8140
 
   # ------------------------------------------------------------------ 1M, full context, llama.cpp
-  # The profile above cannot do 1M, so the long-context path stays on the llama.cpp fork.
+  # The profile above stops at 256k, so the long-context path stays on the llama.cpp fork.
   # At 1M the q4_0 KV cache alone is ~9448 MiB, which is why this profile runs
   # `-ub 16 --no-op-offload`: the ~268 MiB that buys goes into --moe-cache-mib 448
-  # instead of prefill throughput. Measured ~51.9 s to load and ~65-99 MiB free.
+  # instead of prefill throughput.
+  #
+  # Wave 7 moved the binary: llama-cpp-qwen4-opt-sm86-znver4 (build 74) ->
+  # llama-cpp-wave7-sm86-znver4 (build 13212, a60d83242: "cache hot PLE rows in RAM and
+  # upload dequantized embeddings"), so LLAMA_QWEN4_PLE_CACHE=1 finally has the code
+  # behind it. The old dir bundles CUDA 13 next to the binary; the wave7 one links the
+  # CUDA 12 runtime like everything else here, so it takes it from strata-v0.2.29-kvfix.
+  # Carries upstream #34075, #33695 and #33976.
   qwen4-gsq-1m:
     useModelName: qwen4-gsq-1m
     aliases:
@@ -157,9 +181,10 @@ models:
     compat:
       ignoreWebsockets: true
     env:
-      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-opt-sm86-znver4
+      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-wave7-sm86-znver4:/opt/llama/strata-v0.2.29-kvfix
+      - LLAMA_QWEN4_PLE_CACHE=1
     cmd: >-
-      /opt/llama/llama-cpp-qwen4-opt-sm86-znver4/llama-server
+      /opt/llama/llama-cpp-wave7-sm86-znver4/llama-server
       -m /models-cache/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
       --ple /models-cache/qwen4-gsq-rco/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
       --mmproj /models-cache/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf

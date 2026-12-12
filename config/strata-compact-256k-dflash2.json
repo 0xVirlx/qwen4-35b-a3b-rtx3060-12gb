@@ -1,0 +1,46 @@
+{
+  "exe": "component:strata-q4-lite/strata-q4-lite",
+  "args": [
+    "--model",
+    "/models-cache/qwen4-strata/Qwen4-35B-A3B-Compact.strata",
+    "--ple-gguf",
+    "/models-cache/qwen4-strata/Qwen4-35B-A3B-PLE-Q4.gguf",
+    "--max-ctx",
+    "262144",
+    "--kv",
+    "q4_0",
+    "--vision",
+    "/models-cache/qwen4-strata/Qwen4-35B-A3B-Vision.strata",
+    "--vision-reserve-mib",
+    "768",
+    "--ram-reserve-mib",
+    "8192"
+  ],
+  "cwd": "/opt/llama/strata-v0.2.29/control",
+  "tokenizer": "/models-cache/qwen4-strata/data/packs/qwen4-35b-a3b-compact/tokenizer",
+  "model_name": "qwen4-35b-a3b-compact",
+  "arch": "qwen4exp_q4_lite",
+  "log": "/tmp/strata-compact-256k.engine.log",
+  "lib_dirs": [
+    "/opt/llama/strata-v0.2.29-kvfix"
+  ],
+  "port": 8140,
+  "drafting": "dflash2",
+  "dflash2": {
+    "pack": "/models-cache/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+    "family": "qwen4",
+    "tap": "block-input"
+  },
+  "user_args": [
+    "--spec",
+    "6",
+    "--draft-conf",
+    "0.60"
+  ],
+  "effort": "high",
+  "thinking": "on",
+  "ui_thinking_written": "on",
+  "backend": "cuda",
+  "host": "127.0.0.1",
+  "open_browser": false
+}
