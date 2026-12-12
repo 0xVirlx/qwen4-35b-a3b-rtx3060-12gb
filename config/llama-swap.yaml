@@ -20,7 +20,7 @@
 # serves the same 262144-token upstream, alongside qwen4-256k, qwen4-strata-256k,
 # qwen4-wave7, qwen4-128k, qwen4-strata-128k and qwen4-gsq-rco-128k.
 #
-# The profile is pinned resident by `skynet-keepalive.timer` (user unit, every 5 min): it
+# The profile is pinned resident by `keepalive.timer` (user unit, every 5 min): it
 # reads /running and only when nothing is loaded sends a 1-token request, so a 1M request
 # that expired on ttl does not leave the serving profile cold.
 #
