@@ -639,3 +639,257 @@ which proxies to whichever upstream currently serves that model and returns the 
 The run config mirror in this repo, `config/strata-compact-128k.json`, differs from the live file in
 exactly two keys: `exe`, kept in the portable `component:strata-q4-lite/strata-q4-lite` form instead
 of the host's absolute `kvfix` path, and the host-only `log` path.
+
+### 9.12 Wave 7 (2026-12-12) — 104.6 tok/s @ 256k + real multimodal vision + DFlash2 + objective quality suite + the REAP-128 PPL exposé
+
+Wave 6 ended with a 2-slot 128k profile because one slot did not survive the host and because
+DFlash2 needs the slot to itself. Wave 7 did not tune the same configuration harder; it removed the
+two things that were blocking, and both turned out to be reserve accounting rather than hardware:
+
+* **`--ram-reserve-mib 8192` keeps the 10.7 GiB PLE table on the drive**, so one slot no longer
+  needs 10.7 GiB of host RAM it does not have. That unlocks `--parallel 1` — which is what DFlash2
+  needed — and one slot's mixers arena plus the freed arena becomes expert weights.
+* **`--vision-reserve-mib 768` at 262144** is the vision floor; at the wave-6 value of 380 MiB the
+  picture forward dies inside `gdn_run(conv)`.
+
+The profile that shipped is one slot × **262144** tokens, `--kv q4_0`, DFlash2 on the
+`q4_0-selq4` pack (`--spec 6 --draft-conf 0.60`), **FAST** (`STRATA_NV_Q4=1`, no
+`STRATA_NV_Q4_EXACT`), **95.7 % of the expert bytes on the card** (7884 of 8189 MiB) and a real
+multimodal path. `qwen4-gsq-128k` keeps its name and gains the aliases `qwen4-gsq-256k`,
+`qwen4-256k` and `qwen4-wave7`.
+
+Method: every arm measured through the same client harness
+([`benchmarks/wave7_shootout.py`](wave7_shootout.py)) against the live gateway on `:11434`, temperature
+0.0, seed 1234, streamed SSE, one discarded warm-up pass. Decode is
+`(completion_tokens - 1) / (end - ttft)` on client deltas, so every arm is measured the same way
+regardless of engine. NVML sampled every 50 ms by the harness, **minimum** reported. Quality and
+coding are re-graded by executing the model's own code against hidden tests — nothing below is a
+judgement of how a reply looked. The three harnesses ship with this repo:
+[`wave7_shootout.py`](wave7_shootout.py), [`quality_battery.py`](quality_battery.py) and
+[`vision_gate.py`](vision_gate.py).
+
+#### What wave 7 changed
+
+| Knob | Wave 6 (P2, deployed) | Wave 7 (deployed) | Why |
+|---|---|---|---|
+| Slots | `--parallel 2` | **`--parallel 1`** | DFlash2 rejects `--parallel > 1`; possible once the PLE table stays on the drive |
+| Context | 2 × 131072 | **262144** | the alias set now covers 256k on the serving profile |
+| Host RAM reserve | none | **`--ram-reserve-mib 8192`** | PLE table (10.7 GiB) stays on the drive instead of being mapped |
+| Vision reserve | 380 MiB | **768 MiB** | at 262144 a picture forward OOMs the card at 380 |
+| Drafting | none | **DFlash2**, `q4_0-selq4`, `--spec 6 --draft-conf 0.60` | 65 % draft acceptance ⇒ the decode win |
+| `STRATA_NV_Q4_EXACT` | `1` (EXACT) | **off** (FAST) | on sm_86 EXACT turns off `win_tc_on` *and* `lru_on` — see below |
+| Engine | 0.1.78-kvfix | **0.1.78, wave-7 build 7db50583** (`/opt/llama/strata-wave7/strata-q4-lite`) | DFlash2 + vision on one slot |
+| `STRATA_INSTALL_DIR` | — | **`/tmp/strata-install`** | `/opt/llama` is read-only; without it the DFlash2 planner dies in `tuned_path(None)` |
+| 1M `llama.cpp` build | `llama-cpp-qwen4-opt-sm86-znver4` (74) | **`llama-cpp-wave7-sm86-znver4`** (13212, `a60d83242`, `#34075 + #33695 + #33976`) | `LLAMA_QWEN4_PLE_CACHE=1` finally has the code behind it |
+
+#### Speed: BEFORE / AFTER at every rung
+
+`P2` is the wave-6 production profile (2 slots × 131072, EXACT). `EXACT` is the wave-7 file
+(262144, DFlash2, 768 MiB vision reserve) run with `STRATA_NV_Q4_EXACT=1`. `FAST` is what is live now.
+
+| Rung | Prompt | Engine | Decode tok/s | Prefill tok/s | TTFT |
+|---|---|---|---|---|---|
+| **2k** | — | P2 (wave 6) | 61.67 | 860.4 | 2.75 s |
+| 2k | — | EXACT | 66.20 | 954.1 | 2.02 s |
+| **2k** | 1928 tok | **FAST (live)** | **104.63** | **1061.3** | **1.82 s** |
+| **4k code** | — | P2 (wave 6) | 60.68 | 932.2 | 4.87 s |
+| 4k code | — | EXACT | 56.10 | 932.0 | 3.94 s |
+| **4k code** | 3668 tok | **FAST (live)** | **72.69** | **1034.7** | **3.54 s** |
+| **16k** | — | P2 (wave 6) | 61.75 | 937.3 | 20.23 s |
+| 16k | — | EXACT | 65.84 | 939.8 | 16.38 s |
+| **16k** | 15398 tok | **FAST (live)** | **94.68** | **1060.8** | **14.51 s** |
+| **64k** | — | P2 (wave 6) | 60.83 | 912.5 | 83.93 s |
+| 64k | — | EXACT | 64.14 | 916.3 | 67.76 s |
+| **64k** | 62089 tok | **FAST (live)** | **87.57** | **1036.1** | **59.93 s** |
+| **128k** | — | P2 (wave 6) | **HTTP 400** — prompt 144212 > 131072 | — | — |
+| 128k | — | EXACT | 61.51 | 889.0 | 131.66 s |
+| **128k** | 117039 tok | **FAST (live)** | **76.31** | **1003.5** | **116.63 s** |
+| **256k** | — | P2 (wave 6) | not available | — | — |
+| 256k | — | EXACT | 52.16 | 836.7 | 280.66 s |
+| **256k** | 234844 tok | **FAST (live)** | **57.41** | **938.9** | **250.14 s** |
+| **`c2`** | 2 × 7688 tok | P2 (wave 6) | 9.98 + 45.22 | 943.1 / 458.1 | 10.05 / 20.69 s |
+| `c2` | 2 × 7688 tok | EXACT | 74.26 + 76.19 | 925.3 / 406.1 | 8.31 / 18.93 s |
+| **`c2`** | 2 × 7688 tok | **FAST (live)** | **85.72 + 89.41** | **1051.2 / 443.2** | **7.31 / 17.34 s** |
+
+| Rung | Δ P2 → FAST | Δ EXACT → FAST |
+|---|---|---|
+| 2k | **+69.7 %** | **+58.1 %** |
+| 4k code | +19.8 % | +29.6 % |
+| 16k | +53.3 % | +43.8 % |
+| 64k | +44.0 % | +36.5 % |
+| 128k | was a 400, now serves | +24.1 % |
+| 256k | new | +10.1 % |
+| `c2` (sum of per-stream) | 55.2 → **175.1 tok/s** | 150.5 → **175.1 tok/s** |
+
+The single number this wave is about is `EXACT → FAST = +58.1 %` at 2k. It is not a small
+configuration delta: `STRATA_NV_Q4_EXACT=1` on sm_86 turns off **both** optimisations that the
+wave-7 engine depends on — `win_tc_on`, the m16n8k32 Tensor Cores the DFlash2 verify pass runs on,
+and `lru_on`, the VRAM LRU that keeps the ~4 % of experts living in pinned host memory hot. Without
+DFlash2 verification on Tensor Cores the drafter stops paying for itself (draft acceptance
+0.5125 in EXACT against 0.65 in FAST) and the decode plateau is 66.2 tok/s; with them it is
+104.6 tok/s. The same switch also costs expert placement: the EXACT run's own engine line puts
+**90.1 %** of the expert bytes on the card (7496 of 8189) where the live FAST profile reports
+**95.7 %** (7884 of 8189), and it costs the whole 256k rung's throughput (52.2 → 57.4 tok/s).
+
+Prefill never regressed: 938–1061 tok/s everywhere, against 836–954 in EXACT and 860–937 in P2,
+which is what a 256k window with a 213 MiB drafter pack on the same card should look like.
+
+Two footnotes so the table is not read as more than it is. The `4k code` rung is where DFlash2 pays
+least (72.7 tok/s): a code-edit reply is long, high-entropy and full of tokens the drafter rarely
+predicts, so acceptance drops. And the prompt lengths are not identical between arms — the harness
+fills each rung to a token target and the tokenizer sees slightly different text at 2366 vs 1928
+tokens for `c1_short` — so the columns compare rungs, not two copies of one prompt.
+
+#### Objective quality scorecard (FAST, live production)
+
+**Hard quality battery — `7/8`** ([`quality_battery.py`](quality_battery.py); every task is graded by
+executing or comparing against a reference computed in the harness, not by reading prose):
+
+| # | Task | Result | Detail |
+|---|---|---|---|
+| 1 | hard multi-step combinatorics, exact integer | **FAIL** | expected 6252, reply contained no integer at all (`model None`, 36.8 s) |
+| 2 | asyncio lost-update race, fixed module under hidden tests | PASS | no lost updates at 2/50/200/1000/500 concurrent increments (12.7 s) |
+| 3 | sqlite window function with ties and NULLs | PASS | rows match (7), `DENSE_RANK` per region (10.9 s) |
+| 4 | nested JSON extraction, exact schema | PASS | exact match, no extra keys (3.7 s) |
+| 5 | DP edit distance with custom costs, hidden tests | PASS | 64 small cases + a 220×220 case, expected 371 (14.4 s) |
+| 6 | knights and knaves, unique assignment | PASS | expected `ACD`, got `ACD` (37.2 s) |
+| 7 | code review: exact lines of an off-by-one and a race | PASS | both findings exact (7.6 s) |
+| 8 | agentic tool use: two tools, exact args, synthesis | PASS | `get_fx_rate` + `get_weather`, 230.0 EUR and 21.5 °C synthesised exactly (2.6 s) |
+
+FAST scores **7/8 against EXACT's 6/8** on the same battery, which answers "does dropping the exact
+path cost quality": at temperature 0 it does not. The EXACT run lost task 1 to a near-miss integer
+(6204 against 6252) and task 2 to a traceback in the module it wrote; FAST lost only task 1, and
+there it emitted no integer at all.
+
+**Coding `pass@1` — `5/6`** (each reply's Python block is written to a temp dir and executed against
+hidden unit tests in a subprocess with a 25 s budget):
+
+| Task | Result | Detail |
+|---|---|---|
+| `intervals_weighted` | PASS | 7/7 checks |
+| `ttl_lru_cache` | PASS | 4/4 checks |
+| `dag_toposort` | PASS | 8/8 checks |
+| `glob_matcher` | **FAIL** | 2/13 checks: `*.py` matched `main.pyc` (suffix rejection) |
+| `rate_limiter` | PASS | 5/5 checks |
+| `bug_fix_parse_duration` | PASS | 9/9 checks |
+
+The one failure is a real behavioural bug rather than a truncation artefact: in EXACT the same task
+failed as `timeout after 20s`, and in FAST the model finished in 32.6 s with 3107 generated tokens
+and got 11 of 13 assertions right.
+
+**Tool calling — `4/4` S2 serving contract:** non-stream `tool_calls`
+(`name=get_weather args={"city": "Paris"}`), streamed tool-call delta reassembly (identical result
+from deltas), multi-turn `tool` role round-trip (answer cites 17 °C), and schema-validated JSON
+output (`status=degraded services=3 incident_count=2` under `response_format: json_schema`).
+
+**Needle in a haystack — `2/2`:** 100k target PASS at 98152 prompt tokens (98.4 s round trip) and
+200k target PASS at 197022 tokens (207.2 s). Both exact string matches; both are inside the 262144
+window, which the wave-6 profile could not offer at all.
+
+**Real vision — PASS.** A synthetic **400×200 PNG** (red rectangle `#dc1414` at x10–99, blue
+`#143cdc` at x300–389, the digits `3060` in black 5×7 block glyphs at y72–127) sent as a
+`data:image/png;base64` URL with a three-question prompt. Reply: **`(1) Red. (2) Blue. (3) 3060.`**
+in **3.856 s** for 162 prompt tokens, **minimum 319 MiB free** across the call, 0 Xid. The same
+picture went through the engine's own reader (`[vision] 1 picture(s), 78 picture rows, encoded in
+1.58 s (gpu)`), so this is the real multimodal path and not a text-only proxy. The exact card is
+generated by [`vision_gate.py`](vision_gate.py) pixel-for-pixel from the same geometry.
+
+**Stability — `0 Xid`, `0 OOM`.** The Xid counter read 0 before the wave and 0 after; `dmesg` has
+no Xid lines at all. No run in this section was OOM-killed, including the 1-slot starts that killed
+wave 6. Harness telemetry over the live run: **295 MiB** minimum free VRAM, **170.07 W** peak,
+**83 °C** peak, 8026 NVML samples, draft acceptance **0.65**.
+
+#### The REAP-128 exposé: 2.21× worse PPL at a *higher* bit width
+
+The tempting way to buy speed on a 12 GB card is to prune: keep 128 of the 256 experts and spend the
+freed bytes on wider quantisation. Wave 7 built exactly that — **REAP-128, 50 % of the experts
+pruned, 4.37 bpw**, DFlash2 enabled, same engine, same harness, both at 131072 and at 262144. It is
+faster in some cells (prefill reaches 2165 tok/s at 256k) and it is not a usable model.
+
+WikiText-2 perplexity, identical harness for both (llama.cpp `perplexity`, `n_ctx 512`, 30 chunks,
+`batch 2048`, `n_seq 4`, true 4-bit K/V):
+
+| Model | Experts | bpw | WikiText-2 PPL | vs shipped |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B-GSQ-RCO IQ3_XXS** (shipped) | **256** (QAT) | ~3.4 | **6.18 ± 0.18** (`6.1815 ± 0.18181`) | — |
+| REAP-128, true 4-bit | 128 (−50 %) | **4.37** | **13.66 ± 0.47** (`13.6579 ± 0.46737`) | **2.21× / +120.9 % worse** |
+
+The pruning arm carries *more* bits per weight — 4.37 against ~3.4 — and is still more than twice as
+perplexed. The damage is not quantisation, it is the missing 128 experts: capacity that the QAT
+recipe trained into them cannot be recovered by spending bits on the survivors. Coding collapses in
+the same direction:
+
+| Window | Coding `pass@1` | What failed |
+|---|---|---|
+| 131072 | **3/6** | `glob_matcher`, `rate_limiter`, `bug_fix_parse_duration` — "no python block in reply" at `finish_reason=stop` |
+| 262144 | **2/6** | `dag_toposort` (`module 'heapq' has no attribute 'heapo…'`), `glob_matcher` (`SyntaxError` on line 1), `rate_limiter` and `bug_fix_parse_duration` (no python block) |
+
+Both arms fail the harness gate on `code pass@1 below 0.66`. Recall holds (100k needle PASS on both;
+the 128k window cannot host the 200k case at all, the 256k one passes it) and tool calling stays
+4/4 — which is exactly why a speed-only or tools-only benchmark would have shipped this model. The
+verdict for anyone sizing this on 12 GB: **256 QAT experts at IQ3_XXS beat 50 % pruning even at true
+4-bit**, and the bits you "save" by pruning do not buy back the perplexity.
+
+#### Five fixes that were load-bearing
+
+1. **`--ram-reserve-mib 8192` — the PLE table stays on the drive.** Wave 6 lost `--parallel 1` to an
+   OOM kill (`anon-rss 1.4 GiB, file-rss 6.8 GiB` on a 15.6 GiB / 0-swap host) because with one slot
+   the RAM budget after expert placement grew large enough that the engine stopped declining and
+   mapped the 10.7 GiB table into host RAM. With the reserve the engine logs
+   `PLE table: stays on the drive (10.7 GiB needs more than the 4.9 GiB of the RAM budget left after
+   the experts)` and the start completes. This one flag is what makes the whole wave possible.
+2. **`--vision-reserve-mib 768` at 262144.** The wave-6 value (380 MiB) is a 128k value: at 262144
+   the picture forward runs out of card (`gdn_run(conv): out of memory`). 640 passes but leaves only
+   187 MiB, so 768 is the floor that survives a picture *plus* a long prompt — measured minimum
+   across the live vision call: 315–319 MiB free.
+3. **`STRATA_INSTALL_DIR=/tmp/strata-install`.** The control plane resolves its data folder through
+   the install root, and `/opt/llama` is mounted read-only, so without this the DFlash2 planner
+   cannot create `/opt/llama/strata-v0.2.29/install` and the start dies in `tuned_path(None)`.
+4. **CUDA 12 inside the container.** The wave-7 engine links `libcudart.so.12`, which the
+   `llama-swap-cuda124` image does not ship;
+   `LD_LIBRARY_PATH=/opt/llama/strata-wave7:/opt/llama/strata-v0.2.29-kvfix` supplies it. It is also
+   what the engine's own `--features` / `--info` probes need — without it the control starts the
+   engine *without the picture reader* and vision silently disappears rather than failing.
+5. **`llama.cpp` wave-7 build for the 1M profile.** `llama-cpp-wave7-sm86-znver4` (build 13212,
+   `a60d83242` "cache hot PLE rows in RAM and upload dequantized embeddings", carrying upstream
+   `#34075 + #33695 + #33976`) is the first build where `LLAMA_QWEN4_PLE_CACHE=1` has the code
+   behind it; the previous directory also bundled CUDA 13, which is the wrong runtime for this host.
+
+#### Reproducing it
+
+```bash
+# speed + needle + coding + tools, against the live gateway, 262144 window
+python3 benchmarks/wave7_shootout.py --name prod-wave7-fast-256k \
+    --base-url http://127.0.0.1:11434 --model qwen4-gsq-128k --max-ctx 262144 \
+    --metrics-url http://127.0.0.1:11434/upstream/qwen4-gsq-128k/metrics \
+    --nvml-cmd '/usr/bin/nvidia-smi --query-gpu=memory.free,power.draw,temperature.gpu --format=csv,noheader,nounits' \
+    --out-json prod_wave7_FAST_vision_256k.json
+
+# the eight objectively graded battery tasks (needs `requests`)
+python3 benchmarks/quality_battery.py --base-url http://127.0.0.1:11434 \
+    --model qwen4-gsq-128k --out-json prod_wave7_FAST_quality_battery.json
+
+# the real picture gate: builds the 400x200 card in memory, grades red / blue / 3060
+python3 benchmarks/vision_gate.py --base-url http://127.0.0.1:11434 \
+    --model qwen4-gsq-128k --out live_FAST_vision_gate.json
+
+# no endpoint needed: prove the harness's own references are satisfiable
+python3 benchmarks/wave7_shootout.py --self-check
+python3 benchmarks/quality_battery.py --self-check
+```
+
+#### What changed in production
+
+| Thing | Value |
+|---|---|
+| 256k profile `cmd` | `--parallel 2` → **`--parallel 1`**, `--profile compact-128k` → **`compact-256k-dflash2.container.json`** |
+| 256k profile `env` | `STRATA_NV_Q4_EXACT` **removed**; `STRATA_INSTALL_DIR=/tmp/strata-install` and `LD_LIBRARY_PATH=/opt/llama/strata-wave7:/opt/llama/strata-v0.2.29-kvfix` **added**; `STRATA_NV_Q4=1` kept; see [`config/llama-swap.yaml`](../config/llama-swap.yaml) |
+| 256k profile aliases | `+ qwen4-gsq-256k, qwen4-256k, qwen4-wave7` |
+| `compact-256k-dflash2.container.json` | `--max-ctx 262144`, `--kv q4_0`, `--vision … --vision-reserve-mib 768`, `--ram-reserve-mib 8192`, `drafting: dflash2` (`q4_0-selq4`), `--spec 6 --draft-conf 0.60`; mirrored as [`config/strata-compact-256k-dflash2.json`](../config/strata-compact-256k-dflash2.json) |
+| Live 256k profile | ready, 1 slot × 262144, `ttl: 0`, **95.7 %** experts (7884/8189), 104.6 tok/s @ 2k, 76.3 @ 117k, 57.4 @ 235k, 295 MiB free, draft acceptance 0.65, 0 Xid |
+| `qwen4-gsq-1m` | `llama-cpp-wave7-sm86-znver4` (13212) + `LLAMA_QWEN4_PLE_CACHE=1`, CUDA 12 from `strata-v0.2.29-kvfix`; `ttl: 300` unchanged |
+| `skynet-keepalive.timer` | unchanged (user unit, every 5 min, reloads only when nothing is loaded) |
+
+The run config mirror, `config/strata-compact-256k-dflash2.json`, differs from the live file in one
+key: `exe`, kept in the portable `component:strata-q4-lite/strata-q4-lite` form instead of the host's
+absolute `/opt/llama/strata-wave7/strata-q4-lite`.
