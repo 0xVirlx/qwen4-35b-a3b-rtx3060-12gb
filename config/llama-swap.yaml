@@ -3,7 +3,7 @@
 # This is the configuration that was live on the reference machine at the end of the
 # 2026-12-12 experiment (see benchmarks/results.md, section 9.12). Two profiles:
 #
-#   qwen4-gsq-128k   one slot x 262144 ctx, served by Strata v0.2.29 (engine 0.1.78,
+#   qwen4-gsq-256k   one slot x 262144 ctx, served by Strata v0.2.29 (engine 0.1.78,
 #                    wave-7 build 7db50583) on the StrategyCompact file with DFlash2
 #                    drafting, preloaded at startup, ttl 0, 95.7 % of the expert bytes
 #                    on the card (7884 of 8189), 938-1061 tok/s prefill, 104.6 tok/s
@@ -12,8 +12,9 @@
 #   qwen4-gsq-1m     one slot x 1048576 ctx, served by the llama.cpp wave-7 build
 #                    (a60d83242, CUDA 12) with LLAMA_QWEN4_PLE_CACHE=1
 #
-# The 128k name is kept for compatibility: it now serves 262144 tokens, and the aliases
-# qwen4-gsq-256k / qwen4-256k / qwen4-wave7 point at the same upstream.
+# The primary name is qwen4-gsq-256k. The 128k name is kept as a compatibility alias: it
+# serves the same 262144-token upstream, alongside qwen4-256k, qwen4-strata-256k,
+# qwen4-wave7, qwen4-128k, qwen4-strata-128k and qwen4-gsq-rco-128k.
 #
 # The profile is pinned resident by `skynet-keepalive.timer` (user unit, every 5 min): it
 # reads /running and only when nothing is loaded sends a 1-token request, so a 1M request
@@ -74,7 +75,7 @@ hooks:
   on_startup:
     # The 256k profile is the resident one: it answers the first request without paying
     # a model load, and it is the profile the gateway routes by default.
-    preload: [qwen4-gsq-128k]
+    preload: [qwen4-gsq-256k]
 
 models:
 
@@ -118,17 +119,18 @@ models:
   # LD_LIBRARY_PATH: the wave7 build links libcudart.so.12, which the image does not ship;
   # the two dirs carry the CUDA 12 runtime (and are what the engine's own --features /
   # --info probes need, or the control would start it without the picture reader).
-  qwen4-gsq-128k:
-    # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap
-    # rewrites it to this.
+  qwen4-gsq-256k:
+    # The name Strata reports upstream; clients ask for `qwen4-gsq-256k` (or one of the
+    # aliases below, including the older `qwen4-gsq-128k`) and llama-swap rewrites it to this.
     useModelName: qwen4-35b-a3b-compact
     aliases:
+      - qwen4-256k
+      - qwen4-strata-256k
+      - qwen4-wave7
+      - qwen4-gsq-128k           # compatibility: the pre-wave-7 primary name
       - qwen4-128k
       - qwen4-strata-128k
       - qwen4-gsq-rco-128k
-      - qwen4-gsq-256k
-      - qwen4-256k
-      - qwen4-wave7
     ttl: 0                      # resident: never evicted on a timer
     evict_cost: 150             # highest cost => last to be evicted
     capacities:
