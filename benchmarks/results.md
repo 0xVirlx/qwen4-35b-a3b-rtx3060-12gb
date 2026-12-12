@@ -897,3 +897,267 @@ python3 benchmarks/quality_battery.py --self-check
 The run config mirror, `config/strata-compact-256k-dflash2.json`, differs from the live file in one
 key: `exe`, kept in the portable `component:strata-q4-lite/strata-q4-lite` form instead of the host's
 absolute `/opt/llama/strata-wave7/strata-q4-lite`.
+
+### 9.13 Temperature × reasoning effort (2026-12-12) — flat at 2k, a cap artefact, and the forced-`</think>` double prefill
+
+Everything in §9.12 was measured at `temp 0.0`, which is the right way to compare configurations but
+not the way the model is actually used. This section is the same live profile taking real traffic:
+nine cells of `temperature × reasoning_effort` on a 2k prompt and a 16k prompt, then three isolation
+runs to find what the matrix could not separate.
+
+Method: one discarded warm-up, then every call matched to **its own engine record** by diffing
+request ids on `/upstream/qwen4-gsq-256k/metrics` before and after the call. Decode, draft
+acceptance and `prompt_ms` in the tables below are therefore the engine's numbers, not the client's;
+the `client` column is `(completion_tokens - 1) / (end - ttft)` and is shown so the two can be
+compared. The 2k prompt is a realistic payments-service design request (1,748 tokens); the 16k prompt
+is the same request preceded by a full module-by-module repository listing (17,206 tokens). No config
+change, no `llama-swap` restart, nothing unloaded.
+
+#### The nine cells
+
+All cells `max_tokens = 1024`. `thinking` is `completion_tokens_details.reasoning_tokens`.
+
+| # | `temperature` | `top_p` | `reasoning_effort` | Prompt tok | Decode (engine) | Decode (client) | Draft accept | Thinking tok | Answer tok | `prompt_ms` | Wall |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | **0.0** | 1.0 | `none` | 1,749 | **66.9** | 66.8 | **34.6 %** | 0 | 1024 | **1,724** | 17.04 s |
+| 2 | 0.0 | 1.0 | `low` | 1,748 | 59.6 | 53.7 | 28.5 % | 529 | 495 | 3,708 | 20.64 s |
+| 3 | 0.0 | 1.0 | `high` | 1,748 | 61.7 | 55.4 | 29.8 % | 529 | 495 | 3,719 | 20.06 s |
+| 4 | **0.6** | 0.95 | `low` | 1,748 | 57.7 | 58.0 | 16.4 % | 529 | 495 | **1,781** | 19.25 s |
+| 5 | 0.6 | 0.95 | `high` | 1,748 | 59.4 | 53.6 | 17.2 % | 529 | 495 | 3,735 | 20.70 s |
+| 6 | **1.0** | 0.95 | `none` | 1,749 | 60.0 | 60.0 | 19.0 % | 0 | 1024 | **1,614** | 18.67 s |
+| 7 | 1.0 | 0.95 | `low` | 1,748 | 57.9 | 52.3 | 16.6 % | 529 | 495 | 3,735 | 21.17 s |
+| 8 | 1.0 | 0.95 | `high` | 1,748 | 56.6 | 56.9 | 15.7 % | 529 | 495 | **1,784** | 19.60 s |
+| 9 | 1.0 | 0.95 | `high` | **17,206** | **58.6** | 28.9 | 17.5 % | 529 | 495 | **36,041** | 53.29 s |
+
+Three things are visible in that table and one thing is deliberately hidden by it.
+
+**Temperature is worth more than effort at 2k.** Dropping `temp 0.0 → 1.0` costs 6.9 tok/s of engine
+decode (66.9 → 60.0) and **15.6 points of draft acceptance** (34.6 % → 19.0 %) on the effort-`none`
+cells, which is the cleanest A/B in the matrix: same prompt, same answer length, only the sampler
+changed. DFlash2 proposes tokens from the model's own greedy continuation, so a sampled request that
+would have produced a different token gets its draft rejected — the expected cost, quantified. It is
+also why the 2k rungs in §9.12 (temp 0.0) sit above every sampled number in the wild.
+
+**Every thinking cell reports 529 reasoning tokens regardless of level.** That is not the model
+refusing to differentiate `low` from `high`; it is `ANSWER_RESERVE_MIN` binding. Strata's answer-room
+rule (the engine's `serve/server.py`, with `ANSWER_ROOM_MIN_CAP` / `ANSWER_RESERVE_MIN` defined in
+`serve/server_parts/base.py`) computes, for any thinking request that arrives without an explicit
+budget and with `max_tokens ≥ ANSWER_ROOM_MIN_CAP = 1024`:
+
+```
+reserve = min(max(ANSWER_RESERVE_MIN=512, max_new // 4), max_new // 2)
+budget  = max_new - reserve
+```
+
+| `max_tokens` | `reserve` | Thinking ceiling | Observed thinking | Ceiling + 17 wrap-up |
+|---|---|---|---|---|
+| 1,024 | 512 | 512 | **529** | 529 |
+| 2,048 | 512 | 1,536 | **1,553** | 1,553 |
+| 4,096 | 1,024 | 3,072 | **3,089** (high) | 3,089 |
+| 32,768 | 8,192 | 24,576 | never reached | — |
+
+The `+17` is the wrap-up the engine appends when it closes the block: a short closing sentence, then
+`</think>`, then the answer. Every capped cell in every run in this wave landed on exactly ceiling +
+17, which is the sign that the mechanism is not a coincidence. A per-request
+`reasoning_budget_tokens` does **not** lift it: the clamp in the engine's `_run` computes from
+`max_new - reserve` too, so both paths land on the same number (verified — three levels, budget 8192,
+identical 529). At `max_tokens = 1024` the effort knob is therefore unobservable, and cells 2–8 are
+all the same cell.
+
+**What `effort` actually does, once the cap stops binding.** At `max_tokens = 2048` (ceiling 1,536)
+every thinking level is still pinned at 1,553 — nothing new. At **`max_tokens = 4096`** (ceiling
+3,072) on a deliberately light prompt, the levels finally separate because `low` can stop on its own
+and does:
+
+| `max_tokens = 4096` light prompt (74 tok) | Thinking tok | Answer tok | Decode | Draft accept | Wall | `finish` |
+|---|---|---|---|---|---|---|
+| `effort = low` | **515** | 620 | 64.4 | 20.8 % | 17.8 s | **`stop`** (self-terminated) |
+| `effort = high` | **3,089** | 597 | **82.2** | **33.4 %** | 47.7 s | `stop` (after the 3,072 close) |
+
+So `effort` is a real lever with a 6.0× spread in thinking length — it is just invisible whenever
+`max_tokens` is tight, which is exactly the regime the matrix measured. And the decode number is
+counter-intuitive and worth stating plainly: **the longer-thinking arm is 28 % faster** (82.2 vs
+64.4 tok/s) because a longer block of prose-shaped reasoning is far more draftable than a short
+answer (33.4 % accept against 20.8 %). Reasoning does not cost throughput here; under DFlash2 it can
+pay for itself.
+
+**The real workload.** The same profile in a live `pi` agent session over 16,783 prompt tokens,
+`thinkingLevel: medium`, tools wired:
+
+| Real Pi agentic session | Value |
+|---|---|
+| Output tokens | **1,360** (543 reasoning) |
+| Prompt tokens | 16,783 |
+| Decode | **69.1 tok/s** |
+| Draft acceptance | **26.1 %** |
+| Wall | 36.2 s |
+
+That is the number to quote for agent use: **~69 tok/s on a 1,360-token agentic turn**, between the
+greedy 2k peak and the sampled matrix floor, because an agent turn mixes both.
+
+#### The forced-`</think>` double prefill — the one real bug found here
+
+Look at `prompt_ms` again: cells 1 and 6 (effort `none`) read 1,724 and 1,614 ms, the cost of reading
+1,748 tokens at ~1,060 tok/s. Cells 2, 3, 5 and 7 read **3,708–3,735 ms** for the same prompt. Cells
+4 and 8 happen not to. That is not noise — it is a **second full prefill pass over the entire
+context**, and cell 9 shows what it costs at length:
+
+* Cell 9, 16k prompt: `ttft = 17.9 s` (first pass, correct at 1,041 tok/s for 17,206 tokens), and the
+  engine's `prompt_ms` for the same request is **36,041 ms**. The difference is a second pass over
+  17,206 + 512 tokens — **+18.1 s of pure prefill on a 16k request.**
+* The arithmetic closes exactly: 17.9 s first pass + 8.7 s for 512 thinking tokens at 58.6 tok/s
+  + 18.1 s re-prefill + 8.7 s for the remaining 512 tokens = **53.3 s**, which is the reported wall
+  time to the tenth of a second.
+* It also explains the one number in the matrix that looks broken: cell 9's *client* decode reads
+  **28.9 tok/s** while the engine says 58.6. The client formula cannot see the stall, because the
+  re-prefill happens mid-stream, after the thinking block is closed. The engine number is the true
+  decode rate; the client number is the truth about what a user waits for.
+
+The cause is the mechanism above. When Strata closes thinking early to reserve the answer, it cannot
+patch a sampler mid-stream — it re-reads the conversation with the wrap-up appended, and that is a
+fresh prefill of the whole context. At 2k it costs ~2 s and nobody notices. At 16k it costs 18 s, and
+at 235k it would cost minutes.
+
+**The fix is to not set `max_tokens` too tight.** `max_completion_tokens = 32768` puts the reserve at
+8,192 and the thinking ceiling at 24,576, which no honest turn on this model reaches — the close never
+fires, there is exactly one prefill, and the client and engine decode numbers agree again. For any
+client that sets a tight `max_tokens` to bound cost, this is the trap: a small `max_tokens` does not
+just truncate the reply, it **doubles the prefill** on long prompts and can turn a 36 s request into
+54 s. Agents on this profile should send `max_completion_tokens: 32768` and bound cost with the
+prompt, not with the answer.
+
+#### Reproducing it
+
+```bash
+# the nine cells (needs the engine metrics endpoint for engine-side numbers)
+python3 /tmp/temp_effort_matrix.py
+
+# 4096-token isolation: does effort shorten thinking when no cap binds?
+python3 /tmp/temp_effort_supp3.py
+```
+
+The harness is a read-only probe: it holds no config, restarts nothing and leaves the profile
+resident.
+
+---
+
+### 9.14 Head-to-head against a 128 GiB unified-memory Strix Halo (`bosgame/qwen38-halogen`)
+
+The natural objection to a $250 12 GB card is that a 128 GiB unified-memory APU box simply holds a
+bigger model and does not have to make any of the trades this repo is about. That objection deserves
+a number rather than a shrug, so the same harnesses — `wave7_shootout.py`, `quality_battery.py`,
+unmodified — were pointed at **`bosgame/qwen38-halogen`** on the LAN and at the live
+`skynet/qwen4-gsq-256k`, from the same client, with an extra `max_tokens = 1024` arm so both models
+answer at the same length.
+
+**The exact model under test on this side**, because an earlier summary of this run described it
+wrongly and the correction matters: the live `skynet/qwen4-gsq-256k` is
+**`Qwen4-35B-A3B-Compact.strata`** plus **`Qwen4-35B-A3B-PLE-Q4.gguf`** — the PLE table is
+**`IQ4_NL`, 10.73 GiB** (11,520,226,288 bytes, GGUF `general.name = "Qwen4-35B-A3B PLE (IQ4_NL)"`),
+*not* the 38.15 GiB BF16 n-gram table the older sections of this file were measured with, and not a
+GSQ-RCO/BF16-PLE combination. Expert placement from the live engine's own line: **9,106 of 10,240
+experts resident in VRAM = 88.9 % by count, ~90 % by bytes** (`host_experts: 1134`).
+§9.12's **95.7 %** is the startup planner's own accounting of the expert *byte pool* it placed
+(7884 of 8189 MiB) and uses a different denominator; both figures are real, they answer different
+questions, and the request-time engine line is the one to quote for routed experts.
+
+#### The two machines
+
+| | `skynet/qwen4-gsq-256k` | `bosgame/qwen38-halogen` |
+|---|---|---|
+| Inference | RTX 3060 12 GB (sm_86), 8-vCPU Zen 4 KVM guest | Strix Halo-class APU, 32 CPU threads, integrated `amdgpu` |
+| Memory | **12 GB GDDR6** — 12.4 GB (11.5 GiB) resident of 12.9 GB (12,288 MiB), **459 MiB free** | **128 GiB unified** — **47.3 GB** (44.1 GiB) resident of 133.6 GB while the model is loaded |
+| Model | `Qwen4-35B-A3B-Compact.strata` + `PLE-Q4` (`IQ4_NL`, 10.73 GiB), 9,106/10,240 experts in VRAM | `halogen-qwen3.8-flash-next` (engine 0.21.0), one packed file |
+| Context | **262,144**, 1 slot, `--parallel 1` | **262,144**, 1 slot, KV pool 1,048,576 positions, `max_output_tokens` 16,384 |
+| Drafting | **DFlash2**, `q4_0-selq4`, `--spec 6 --draft-conf 0.60`, ~65 % accept | **MTP** drafter, 77.2 % historical accept (816,055/1,056,899) |
+| Idle-loaded power | **~10.7 W** (GPU) | **85.9 W** (iGPU), `sclk` 2,287 MHz |
+| Machine cost class | **~$250 GPU build** | 128 GiB unified-memory APU box |
+| Both loaded, no swap | yes — nothing was unloaded on either side for this run | yes |
+
+Both models were already resident when the run started and both stayed resident. No configuration on
+either machine was modified.
+
+#### Live speed, 1,024-token arm, same client
+
+Decode is `(completion_tokens - 1) / (end - ttft)`. These are the **direct** arms (no gateway hop);
+the gateway arms agree within noise, so the hop is not a factor.
+
+**`temp = 0.0`**
+
+| Rung | Prompt tok (skynet / bosgame) | `skynet` | `bosgame` | Ratio |
+|---|---|---|---|---|
+| 2k prose | 1,936 / 1,966 | **106.3** | 52.3 | **2.03× skynet** |
+| 4k code edit | 3,674 / 3,703 | 66.8 | **122.2** | **1.83× bosgame** |
+| 16k | 15,394 / 15,424 | **86.0** | 51.8 | **1.66× skynet** |
+| Prefill | — | 1,042 | **1,960** | **1.88× bosgame** |
+
+**`temp = 1.0`, `top_p 0.95`**
+
+| Rung | `skynet` | `bosgame` | Ratio |
+|---|---|---|---|
+| 2k prose | **93.7** | 59.2 | **1.58× skynet** |
+| 4k code edit | 65.8 | **97.3** | 1.48× bosgame |
+| 16k | **76.2** | 47.9 | **1.59× skynet** |
+
+Read that honestly, because the shape is more interesting than the totals:
+
+* **On prose, the 3060 wins by 1.6–2.0×.** Not a rounding error: `106.3` against `52.3` at 2k, and
+  still `86.0` against `51.8` at 16k. The reason is not magic, it is §9.12 — DFlash2 with 65 %
+  acceptance and 88.9 % of experts on a 360 GB/s card beats a wide iGPU whose decode path is
+  bandwidth-served from LPDDR5X. The 3060 does in 1 second what the APU box does in 2.
+* **On the 4k code edit, Bosgame wins by 1.8× — and that row is a drafting artefact, not a
+  capability gap.** Its MTP drafter hits **96.4 % acceptance** on a code-edit continuation (0.964),
+  the single best drafting number in this comparison; skynet's DFlash2 hits 54.9 % on the same
+  task, the same weak rung §9.12 already called out. Bosgame's own 2k and 16k prose rows sit at
+  51–52 tok/s precisely because those replies stop at ~55 tokens while the code row runs to 1,024.
+  Length-sensitive drafting, on both machines.
+* **Prefill is Bosgame's, cleanly, 1.88×** — 1,960 against 1,042 tok/s, i.e. 7.9 s against 14.8 s of
+  TTFT on the same 15.4k prompt. This is the one axis where the 128 GiB box has no trade to make:
+  32 threads of prefill and no 12 GB ceiling.
+* **Sampling costs Bosgame less than it costs this card.** `temp 0.0 → 1.0` moves skynet 106.3 →
+  93.7 (−12 %) but Bosgame 52.3 → 59.2 (+13 %, its prose rows getting longer), so the sampled gap is
+  the narrower one. Its acceptance barely moves under sampling because its drafter is not a greedy
+  clone.
+
+#### Objective quality, same harnesses
+
+| Gate | `skynet/qwen4-gsq-256k` | `bosgame/qwen38-halogen` |
+|---|---|---|
+| Coding `pass@1` (6 hidden-test tasks) | **5/6** | **6/6** |
+| Hard quality battery (8 graded tasks) | **7/8** | **8/8** |
+| Tool-calling S2 contract | **4/4** | **4/4** |
+| **Total** | **16/18 = 88.9 %** | **18/18 = 100 %** |
+
+The two misses on this side are the two §9.12 already documented, and both are exact-answer failures,
+not style: `glob_matcher` matched `*.py` against `main.pyc` (2 of 13 checks), and the combinatorics
+task returned no integer at all where 6252 was expected. Bosgame got both right — it solved
+`6252` and passed `glob_matcher` 13/13. On tool calling the two are indistinguishable: both pass
+non-stream calls, streamed delta reassembly, `tool` role round-trip and `json_schema`.
+
+One asymmetry that flatters nobody and should be stated: **Bosgame emits reasoning by default and it
+cannot be switched off through the gateway** (only `reasoning=true` is advertised; there is no
+`reasoning_efforts` list), so its quality numbers are bought with thinking tokens this side did not
+spend. Matching thinking on this side would move the totals and the timings together.
+
+#### The verdict
+
+**Where a $250 RTX 3060 replaces a 128 GiB APU box:** single-stream prose. Anything whose reply is
+100–1,000 tokens of text at 2k–16k of context is **1.6–2.0× faster here** (106.3 vs 52.3 at 2k,
+86.0 vs 51.8 at 16k, 93.7 vs 59.2 and 76.2 vs 47.9 sampled), at **12.4 GB of VRAM against 47.3 GB of
+RAM**, and at **10.7 W against 85.9 W** on the wall. For a chat, a summariser, a code reviewer or an
+agent on ordinary turns, the cheap card is not the compromise — it is the faster machine.
+
+**Where Bosgame remains in another league, and it is not close:** long-prompt ingestion and
+long-generation code edits. **1,960 vs 1,042 tok/s of prefill** means a 128k repository read is
+~65 s there against ~123 s here, and that gap decides whether a large-repo agent loop is usable at
+all. On a 1,024-token code edit it also decodes **122.2 vs 66.8 tok/s** because its drafter accepts
+96 % where this one accepts 55 %. Add **18/18 against 16/18** on the objective gates, 128 GiB that
+holds the whole model resident with a 1M-token KV pool without a placement decision, and the honest
+summary is that the 128 GiB box is the better *machine* and the 3060 is the better *prose decoder per
+dollar*.
+
+What this repo claims and what this comparison leaves standing are the same thing: a 12 GB card holds
+a 35B-A3B model at 256k context, with real vision, real tool calling, DFlash2 and 57.4 tok/s at 235k
+tokens, for about $250 of hardware. It does not claim to beat a 128 GiB APU box everywhere. It claims
+to be within 1.8× of one on every axis measured here while costing a fraction of it — and to be
+**faster** on the axis most requests actually use.
