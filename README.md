@@ -19,9 +19,11 @@ spends that budget differently, and the numbers above are what each choice was w
 ## Deployed MVP (verified 2026-12-12, wave 7)
 
 The three profiles above are the tuning record. What is actually deployed today is **two profiles**,
-because a single-slot **256k** serving profile with speculative decoding replaced both 256k and 512k:
+because a single-slot **256k** serving profile with speculative decoding replaced both 256k and 512k.
+The resident profile is served as **`qwen4-gsq-256k`**; the older `qwen4-gsq-128k` name stays in the
+config as a compatibility alias for the same upstream.
 
-| | `qwen4-gsq-128k` | `qwen4-gsq-1m` |
+| | `qwen4-gsq-256k` | `qwen4-gsq-1m` |
 |---|---|---|
 | Engine | **Strata v0.2.29**, engine `strata-q4-lite` **0.1.78**, wave-7 build `7db50583`, DFlash2 on | llama.cpp fork `llama-cpp-wave7-sm86-znver4` (build 13212, `a60d83242`) |
 | Context | **262144**, 1 slot (`--parallel 1`) | 1048576, 1 slot |
@@ -83,7 +85,7 @@ because a single-slot **256k** serving profile with speculative decoding replace
   single-stream decode.
 * **Metrics have to survive a swap.** The engine's own `/metrics` vanish whenever `llama-swap`
   unloads the profile, so the scrape target is
-  `/upstream/qwen4-gsq-128k/metrics/prometheus` on the gateway (`skynet:9800`): it proxies to
+  `/upstream/qwen4-gsq-256k/metrics/prometheus` on the gateway (`skynet:9800`): it proxies to
   whichever upstream currently serves that model and returns the `llamacpp:*` counters. The NVML
   numbers come from `/usr/bin/nvidia-smi`, replaced by a small ELF shim linked against
   `libnvidia-ml.so.1` because the packaged stub returned nothing for `--query-gpu=memory.free`.
@@ -226,7 +228,7 @@ Numbers in sections 1–7 below were measured against the 38.15 GiB BF16 table.
 ### Orchestration: `llama-swap` or plain `llama-server`
 
 Both work. `llama-swap` is what the deployed setup uses so a single OpenAI-compatible endpoint can
-serve `qwen4-gsq-128k` (2 slots) and `qwen4-gsq-1m` by model name, loading and evicting profiles on
+serve `qwen4-gsq-256k` (1 slot) and `qwen4-gsq-1m` by model name, loading and evicting profiles on
 demand; the three-context layout in the tables below (256k / 512k / 1M) is served by the same
 mechanism with the older profile set. It is **not** required: each profile below is a complete
 standalone `llama-server` command you can run directly.
@@ -292,9 +294,9 @@ that two profiles never co-reside; with one card and `ttl: 0` they rarely matter
 ### Step 4 — Verify and smoke-test
 
 ```bash
-# standalone listens on 8126/8127/8128 (128k Strata on 8140); llama-swap on 8080
+# standalone listens on 8126/8127/8128 (256k Strata on 8140); llama-swap on 8080
 curl -s http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
-# qwen4-gsq-128k  qwen4-gsq-1m
+# qwen4-gsq-256k  qwen4-gsq-1m
 
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -754,18 +756,19 @@ next long prompt will OOM the context allocation.
 ## `llama-swap` usage
 
 [`config/llama-swap.yaml`](config/llama-swap.yaml) is a drop-in with the two deployed profiles,
-`qwen4-gsq-128k` preloaded at startup and capacity routing on a single 12200 MiB pool:
+`qwen4-gsq-256k` preloaded at startup and capacity routing on a single 12200 MiB pool:
 
 ```bash
 llama-swap --config config/llama-swap.yaml --listen 127.0.0.1:8080
 curl -s http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
-# qwen4-gsq-128k  qwen4-gsq-1m
+# qwen4-gsq-256k  qwen4-gsq-1m
 ```
 
-The API is OpenAI-compatible, so you just pick the profile by model name — `qwen4-128k`,
-`qwen4-256k`, `qwen4-wave7`, `qwen4-1m` and the `qwen4-strata-128k` / `qwen4-gsq-rco*` aliases all
-resolve. The `qwen4-gsq-128k` name is kept for compatibility: it serves **262144** tokens, one slot,
-with DFlash2. `ttl: 0` keeps it resident until eviction; `evict_cost: 150` makes the fast profile the
+The API is OpenAI-compatible, so you just pick the profile by model name — `qwen4-256k`,
+`qwen4-strata-256k`, `qwen4-wave7`, `qwen4-1m` and the `qwen4-gsq-128k` / `qwen4-128k` /
+`qwen4-strata-128k` / `qwen4-gsq-rco*` aliases all resolve. The `qwen4-gsq-128k` name is kept for
+compatibility only: it serves the same **262144** tokens, one slot, with DFlash2. `ttl: 0` keeps it
+resident until eviction; `evict_cost: 150` makes the fast profile the
 last to be evicted. The three-context profile set (256k / 512k / 1M) in the tables below is the
 previous layout; see [Deployed MVP](#deployed-mvp-verified-2026-12-12-wave-7).
 

@@ -656,7 +656,10 @@ The profile that shipped is one slot × **262144** tokens, `--kv q4_0`, DFlash2 
 `q4_0-selq4` pack (`--spec 6 --draft-conf 0.60`), **FAST** (`STRATA_NV_Q4=1`, no
 `STRATA_NV_Q4_EXACT`), **95.7 % of the expert bytes on the card** (7884 of 8189 MiB) and a real
 multimodal path. `qwen4-gsq-128k` keeps its name and gains the aliases `qwen4-gsq-256k`,
-`qwen4-256k` and `qwen4-wave7`.
+`qwen4-256k` and `qwen4-wave7`. (Later on 2026-12-12 the primary name was promoted: the profile is
+now served as **`qwen4-gsq-256k`** and `qwen4-gsq-128k` became the compatibility alias — see the
+production table below. Every measurement in this section was taken while the primary key was still
+`qwen4-gsq-128k`; the alias resolves to the same upstream, so the arms are unchanged.)
 
 Method: every arm measured through the same client harness
 ([`benchmarks/wave7_shootout.py`](wave7_shootout.py)) against the live gateway on `:11434`, temperature
@@ -860,18 +863,18 @@ verdict for anyone sizing this on 12 GB: **256 QAT experts at IQ3_XXS beat 50 % 
 ```bash
 # speed + needle + coding + tools, against the live gateway, 262144 window
 python3 benchmarks/wave7_shootout.py --name prod-wave7-fast-256k \
-    --base-url http://127.0.0.1:11434 --model qwen4-gsq-128k --max-ctx 262144 \
-    --metrics-url http://127.0.0.1:11434/upstream/qwen4-gsq-128k/metrics \
+    --base-url http://127.0.0.1:11434 --model qwen4-gsq-256k --max-ctx 262144 \
+    --metrics-url http://127.0.0.1:11434/upstream/qwen4-gsq-256k/metrics \
     --nvml-cmd '/usr/bin/nvidia-smi --query-gpu=memory.free,power.draw,temperature.gpu --format=csv,noheader,nounits' \
     --out-json prod_wave7_FAST_vision_256k.json
 
 # the eight objectively graded battery tasks (needs `requests`)
 python3 benchmarks/quality_battery.py --base-url http://127.0.0.1:11434 \
-    --model qwen4-gsq-128k --out-json prod_wave7_FAST_quality_battery.json
+    --model qwen4-gsq-256k --out-json prod_wave7_FAST_quality_battery.json
 
 # the real picture gate: builds the 400x200 card in memory, grades red / blue / 3060
 python3 benchmarks/vision_gate.py --base-url http://127.0.0.1:11434 \
-    --model qwen4-gsq-128k --out live_FAST_vision_gate.json
+    --model qwen4-gsq-256k --out live_FAST_vision_gate.json
 
 # no endpoint needed: prove the harness's own references are satisfiable
 python3 benchmarks/wave7_shootout.py --self-check
@@ -889,6 +892,7 @@ python3 benchmarks/quality_battery.py --self-check
 | Live 256k profile | ready, 1 slot × 262144, `ttl: 0`, **95.7 %** experts (7884/8189), 104.6 tok/s @ 2k, 76.3 @ 117k, 57.4 @ 235k, 295 MiB free, draft acceptance 0.65, 0 Xid |
 | `qwen4-gsq-1m` | `llama-cpp-wave7-sm86-znver4` (13212) + `LLAMA_QWEN4_PLE_CACHE=1`, CUDA 12 from `strata-v0.2.29-kvfix`; `ttl: 300` unchanged |
 | `skynet-keepalive.timer` | unchanged (user unit, every 5 min, reloads only when nothing is loaded) |
+| Primary model name (promoted later on 2026-12-12) | `qwen4-gsq-128k` → **`qwen4-gsq-256k`**; `hooks.on_startup.preload` and the `skynet-keepalive.sh` reload target follow it, and the alias set becomes `qwen4-256k`, `qwen4-strata-256k`, `qwen4-wave7`, **`qwen4-gsq-128k`** (compat), `qwen4-128k`, `qwen4-strata-128k`, `qwen4-gsq-rco-128k` |
 
 The run config mirror, `config/strata-compact-256k-dflash2.json`, differs from the live file in one
 key: `exe`, kept in the portable `component:strata-q4-lite/strata-q4-lite` form instead of the host's
