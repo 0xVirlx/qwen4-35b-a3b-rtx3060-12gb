@@ -1,0 +1,1374 @@
+diff --git i/engine/src/q4lite/q4_dflash2_bw.cu w/engine/src/q4lite/q4_dflash2_bw.cu
+index a43ad0a9..2d453443 100644
+--- i/engine/src/q4lite/q4_dflash2_bw.cu
++++ w/engine/src/q4lite/q4_dflash2_bw.cu
+@@ -34,6 +34,36 @@ namespace {
+ namespace K = strata::kernels;
+ namespace L = strata::ling32::gpu;
+ 
++// Opt-in, explicitly env-gated switches: unset or 0 keeps the previous behaviour bit for bit (clean A/B).
++bool bw_env_on(const char* name) {
++    const char* e = std::getenv(name);
++    return e != nullptr && e[0] != '\0' && e[0] != '0';
++}
++
++// STRATA_BW_Q4_SAMPLED_PQ_SEL: the candidate selector's scores follow CANDIDATE order (sc[] is a selection over the 16
++// candidates with a bilinear adjustment, so the best one can be any of them).  A distribution built from them needs the
++// pairs in descending order, exactly as the raw draft head already hands them over: stable-sort each row once, so the
++// proposal draw and the acceptance see the same q (a different order changes which candidate carries the mass).
++inline void q4_df2_rows_desc(float* val, int32_t* tok, int rows, int K) {
++    if (K <= 0 || K > 16) return;
++    struct Sp { float v; int32_t t; };
++    for (int r = 0; r < rows; ++r) {
++        float* v = val + static_cast<size_t>(r) * K;
++        int32_t* t = tok + static_cast<size_t>(r) * K;
++        bool clean = true;
++        for (int j = 0; j < K && clean; ++j) clean = std::isfinite(v[j]);
++        // Reject a non-finite row BEFORE the sort: a NaN makes `x.v > y.v` violate strict weak ordering, and
++        // std::stable_sort's behaviour on such a comparator is undefined -- it can read past the array, not merely
++        // reorder.  Leaving the row exactly as it came is what the safety net wants to see: make_draft_dist() rejects
++        // it, so both the draw and the acceptance read a point mass on the draft.
++        if (!clean) continue;
++        Sp a[16];
++        for (int j = 0; j < K; ++j) a[j] = Sp{v[j], t[j]};
++        std::stable_sort(a, a + K, [](const Sp& x, const Sp& y) { return x.v > y.v; });
++        for (int j = 0; j < K; ++j) { v[j] = a[j].v; t[j] = a[j].t; }
++    }
++}
++
+ constexpr int kHd = 128;
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+@@ -542,7 +572,7 @@ __global__ void k_q4_df2_select_forks(const float* __restrict__ hp, const float*
+                                       const uint16_t* __restrict__ succ_cb, int rank, int rows,
+                                       const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok,
+                                       float* __restrict__ out_prob, int32_t* __restrict__ alt_tok,
+-                                      float* __restrict__ alt_prob) {
++                                      float* __restrict__ alt_prob, float* __restrict__ out_scores) {
+     __shared__ float vp[256];
+     __shared__ float sc[K::kDf2TopK];
+     __shared__ int prev;
+@@ -573,6 +603,9 @@ __global__ void k_q4_df2_select_forks(const float* __restrict__ hp, const float*
+             if (lane == 0) sc[j] = unary[i * K::kDf2TopK + j] + acc;
+         }
+         __syncthreads();
++        // STRATA_BW_Q4_SAMPLED_PQ_SEL: hand the selector's own scores out (a persistent buffer, no extra kernel and no
++        // allocation here) so the host can draw q from them.  They are NOT in descending order: the host sorts them.
++        if (out_scores && tid < K::kDf2TopK) out_scores[i * K::kDf2TopK + tid] = sc[tid];
+         if (tid == 0) {
+             int bj = 0, aj = 1;
+             float bv = sc[0], av = -INFINITY;
+@@ -1116,6 +1149,7 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
+          alloc(&hsel_, 8 * rank_) &&
+          alloc(&topval_, 8 * 16) &&
+          alloc(&toptok_, 8 * 16) &&
++         alloc(&d_sel_scores_, kRows * kProposalK) &&   // STRATA_BW_Q4_SAMPLED_PQ_SEL: the selector's own scores, allocated once here
+          alloc(&d_b1_tok_, 8) &&
+          alloc(&d_b1_prob_, 8) &&
+          alloc(&d_b1_alt_, 8) &&
+@@ -1159,7 +1193,7 @@ void Q4Dflash2::destroy() {
+     if (device_ >= 0) cudaSetDevice(device_);
+     gpu::bw_vhead_scratch_free(vhead_sc_);
+     fr(logits_); fr(topscratch_);
+-    fr(topval_); fr(toptok_);
++    fr(topval_); fr(toptok_); fr(d_sel_scores_);
+     fr(d_b1_tok_); fr(d_b1_prob_); fr(d_b1_alt_); fr(d_b1_alt_prob_); fr(d_b1_alt2_0_);
+     fr(d_b2_tok_); fr(d_b2_prob_); fr(d_b2_alt_); fr(d_b2_alt_prob_); fr(d_chain_active_);
+     fr(hsel_); fr(fn_rot_); fr(fn_); fr(part_); fr(mlp_); fr(up_); fr(gate_); fr(o_);
+@@ -1307,10 +1341,10 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
+             if (rank_ != 256) { err = "q4_dflash2: selector rank must be 256"; return false; }
+             if (cb_q4_) {
+                 k_q4_df2_select_forks<true><<<1, 256, 0, s>>>(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, ndraft_,
+-                                                              d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob);
++                                                              d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob, d_sel_scores_);
+             } else {
+                 k_q4_df2_select_forks<false><<<1, 256, 0, s>>>(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, ndraft_,
+-                                                               d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob);
++                                                               d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob, d_sel_scores_);
+             }
+         } else {
+             k_q4_df2_greedy_from_topk<<<1, 32, 0, s>>>(topval_, toptok_, ndraft_, out_tok, out_prob, alt_tok, alt_prob);
+@@ -1476,7 +1510,7 @@ bool Q4Dflash2Runner::prefill(Q4Engine& eng, Q4Dflash2& df2, const int* prompt,
+     return true;
+ }
+ 
+-bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, int max_new,
++bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, const int& cap,
+                                     const std::vector<int>& stops, int tree_n, float draft_conf,
+                                     std::vector<int>& out, Stats& stats, std::string& err,
+                                     const std::function<bool(int)>& on_token,
+@@ -1486,7 +1520,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
+     stats = Stats{};
+     out.clear();
+-    if (max_new <= 0) return true;
++    if (cap <= 0) return true;
+ 
+     const int N_max = std::max(2, std::min(16, tree_n));
+     const bool streaming = static_cast<bool>(on_token) || static_cast<bool>(should_stop);
+@@ -1501,7 +1535,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+     const auto t0 = std::chrono::steady_clock::now();
+     out.push_back(first_tok);
+     stats.tokens = 1;
+-    if (is_stop(first_tok) || max_new <= 1) {
++    if (is_stop(first_tok) || cap <= 1) {
+         stats.ms_decode = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+         return true;
+     }
+@@ -1543,8 +1577,8 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+             suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len);
+         stats.used_cond_loop = true;
+         auto post_commit = make_post_commit(N_max);
+-        while (static_cast<int>(out.size()) < max_new && eng.pos() + N_max <= eng.opt.max_ctx) {
+-            const int rem = max_new - static_cast<int>(out.size());
++        while (static_cast<int>(out.size()) < cap && eng.pos() + N_max <= eng.opt.max_ctx) {
++            const int rem = cap - static_cast<int>(out.size());
+             std::vector<int> chunk_out;
+             Q4Engine::CondLoopResult cres{};
+             if (!eng.spec_run_cond_loop(tree_, N_max, rem, 16, stops.data(), static_cast<int>(stops.size()),
+@@ -1552,6 +1586,13 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+                 return false;
+             }
+             stats.rounds += cres.n_rounds;
++            // The WHILE loop builds its tree N_max wide every round (it has no adaptive width), and reports the drafts
++            // the target accepted: a hybrid tree, so the accepted ones are counted as mixed.
++            stats.actual_drafted += cres.n_rounds * (N_max - 1);
++            // q4_engine.cu:81 adds `keep` per round, i.e. the accepted drafts AND that round's bonus token: subtract
++            // the rounds to keep the count to drafts (a negative residual is no round at all, so it is never added).
++            const int acc_cond = cres.total_accepted - cres.n_rounds;
++            if (acc_cond > 0) stats.accepted_mixed += acc_cond;
+             for (int t : chunk_out) out.push_back(t);
+             if (cres.hit_eos || cres.n_rounds == 0) break;
+         }
+@@ -1577,13 +1618,21 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+     }
+ 
+     int prev_anchor = first_tok;
+-    while (static_cast<int>(out.size()) < max_new) {
++    while (static_cast<int>(out.size()) < cap) {
+         if (should_stop && should_stop()) break;
+-        const int rem = max_new - static_cast<int>(out.size());
+-        const bool use_wide = (wide_cap >= 32) && (suf_ctx >= 4) && (suf_len >= 20) &&
+-                              (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx);
++        const int rem = cap - static_cast<int>(out.size());
++        bool use_wide = (wide_cap >= 32) && (suf_ctx >= 4) && (suf_len >= 20) &&
++                        (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx);
++        const int wide_N = !use_wide ? 0
++                         : ((wide_cap >= 64 && suf_len >= 40 && rem >= 32 && eng.pos() + 64 <= eng.opt.max_ctx) ? 64 : 32);
++        // The hold leaves less than a full wide window: skip the wide jump instead of dropping straight to the plain
++        // tail.  A wide round commits (and feeds) the whole window before it emits anything, so it cannot be shrunk,
++        // but it is also not needed: the normal `cur_N` tree speculation below keeps running right down to the last
++        // token and only the final 1..5 tokens (rem < cur_N) hand over to the plain tail.  A caller that cannot be
++        // told (the standalone CLI, out_need_plain == nullptr) keeps its previous behaviour: a wide round is
++        // committed whatever is left of max_new.
++        if (out_need_plain != nullptr && use_wide && rem < wide_N) use_wide = false;
+         if (use_wide) {
+-            const int wide_N = (wide_cap >= 64 && suf_len >= 40 && rem >= 32 && eng.pos() + 64 <= eng.opt.max_ctx) ? 64 : 32;
+             if (!h_suf_valid) {
+                 if (cudaMemcpyAsync(h_suf, suffix_.d_out_toks, static_cast<size_t>(wide_N - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                     cudaStreamSynchronize(st) != cudaSuccess) {
+@@ -1610,9 +1659,11 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+             eng.spec_finish(keep);
+ 
+             ++stats.rounds;
++            stats.actual_drafted += wide_N - 1;   // the drafts this round really proposed (not N_max - 1)
++            if (keep > 1) stats.accepted_suffix += keep - 1;   // a wide round is a pure suffix copy: no neural draft in it
+             if (keep > stats.max_accept) stats.max_accept = keep;
+             bool stopped = false;
+-            for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
++            for (int i = 0; i < keep && static_cast<int>(out.size()) < cap; ++i) {
+                 out.push_back(h_am[i]);
+                 if (on_token && !on_token(h_am[i])) { stopped = true; break; }
+                 if (is_stop(h_am[i])) { stopped = true; break; }
+@@ -1621,7 +1672,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+             // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 or multi-turn RESUME is lossless!
+             if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
+             suffix_.ingest_host_dyn(h_am, keep, st);
+-            if (stopped || static_cast<int>(out.size()) >= max_new) break;
++            if (stopped || static_cast<int>(out.size()) >= cap) break;
+             if (should_stop && should_stop()) break;
+ 
+             suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
+@@ -1653,7 +1704,11 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+             cur_N = std::max(2, std::min(N_max, static_cast<int>(h_cur_n)));
+             tree_ready = true;
+         }
+-        if (eng.pos() + cur_N > eng.opt.max_ctx) {
++        // Greedy commits the whole tree BEFORE it emits, so a window wider than what is left of the hold would commit
++        // (and feed) tokens that are never emitted, leaving the engine past T0 + made - 1 and the next GEN unable to
++        // RESUME.  The tail finishes one token at a time instead.  A caller that cannot be told (the standalone CLI,
++        // out_need_plain == nullptr) keeps its previous behaviour and truncates the window as before.
++        if (eng.pos() + cur_N > eng.opt.max_ctx || (out_need_plain != nullptr && rem < cur_N)) {
+             if (out_need_plain) *out_need_plain = true;
+             break;
+         }
+@@ -1674,9 +1729,11 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+         eng.spec_tree_finish(keep, fed);
+ 
+         ++stats.rounds;
++        stats.actual_drafted += cur_N - 1;   // the tree really carries cur_N - 1 drafts
++        if (keep > 1) stats.accepted_mixed += keep - 1;   // a hybrid tree: neural and suffix children, no honest split
+         if (keep > stats.max_accept) stats.max_accept = keep;
+         bool stopped = false;
+-        for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
++        for (int i = 0; i < keep && static_cast<int>(out.size()) < cap; ++i) {
+             out.push_back(acc[i]);
+             if (on_token && !on_token(acc[i])) { stopped = true; break; }
+             if (is_stop(acc[i])) { stopped = true; break; }
+@@ -1696,7 +1753,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
+     return true;
+ }
+ 
+-bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
++bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, const int& cap,
+                                      const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                                      const std::function<bool(int)>& on_token,
+                                      const std::function<bool()>& should_stop,
+@@ -1704,7 +1761,7 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
+     out_need_plain = false;
+     stats = Stats{};
+     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
+-    if (made >= limit || seq.empty()) return true;
++    if (made >= cap || seq.empty()) return true;
+ 
+     const int V = eng.vocab();
+     const int N_max = std::max(2, std::min({8, tree_n, eng.opt.logits_rows}));
+@@ -1715,8 +1772,80 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
+     const int32_t ft32 = seq.back();
+     suffix_.ingest_host_dyn(&ft32, 1, st);
+ 
++    // Wave 8, all opt-in (unset/0 = the unmodified round, bit for bit):
++    //   STRATA_BW_Q4_SAMPLED_SUFFIX=1        propose from the suffix index this loop already maintains when it holds a
++    //                                        strong copy (>= 4 tokens over >= suffix_min_ctx context tokens) and skip the
++    //                                        neural draft;
++    //   STRATA_BW_Q4_SAMPLED_SUFFIX_MIN_CTX  that context minimum (default 6, clamped to 1..64): a copy that matches
++    //                                        only 3 tokens is mostly coincidence and its rounds rarely pay;
++    //   STRATA_BW_Q4_SAMPLED_PQ=1            draw the drafts from DFlash2's top-16 proposal distribution q and accept
++    //                                        them with the exact min(1, p/q) rule instead of the point-mass u < p(d);
++    //   STRATA_BW_Q4_SAMPLED_PQ_SEL=1        take q from the candidate selector's own scores instead of the raw top-16.
++    static const bool suffix_on = bw_env_on("STRATA_BW_Q4_SAMPLED_SUFFIX");
++    static const bool pq_on = bw_env_on("STRATA_BW_Q4_SAMPLED_PQ");
++    static const bool pq_sel_on = bw_env_on("STRATA_BW_Q4_SAMPLED_PQ_SEL");
++    static const int suffix_min_ctx = [] {
++        int v = 6;
++        if (const char* e = std::getenv("STRATA_BW_Q4_SAMPLED_SUFFIX_MIN_CTX"); e && e[0]) {
++            char* end = nullptr;
++            const long x = std::strtol(e, &end, 10);
++            if (end != e && !*end) v = static_cast<int>(std::min<long>(64, std::max<long>(1, x)));   // any integer, clamped
++        }
++        return v;
++    }();
++    if (suffix_on) suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
++
+     static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
+     const bool use_gpu_sample = gpu_sample_on && N_max <= gpu::SpecGpuSamplerWs::kMaxN;
++    // q's own temperature: DFlash2's head IS the target's lm_head, so its logits share the target's scale and the
++    // target's temperature is the default (that minimises sum|p - q| for a well-calibrated draft block).
++    // STRATA_BW_Q4_SAMPLED_PQ_TD=<float> overrides it, e.g. to flatten a noisy block (see the Wave 8 sweep): only a
++    // strictly positive finite value is taken, anything else is reported once and the default kept.
++    float pq_temp = sp.temperature;
++    if (pq_on) {
++        if (const char* e = std::getenv("STRATA_BW_Q4_SAMPLED_PQ_TD"); e && e[0]) {
++            char* end = nullptr;
++            const float v = std::strtof(e, &end);
++            if (end != e && !*end && std::isfinite(v) && v > 0.0f) {
++                pq_temp = v;
++            } else {
++                static bool said_td = false;
++                if (!said_td) {
++                    said_td = true;
++                    std::fprintf(stderr, "q4-lite: STRATA_BW_Q4_SAMPLED_PQ_TD=%s is not a strictly positive finite "
++                                         "float: using the target's temperature %g\n", e, static_cast<double>(sp.temperature));
++                }
++            }
++        }
++    }
++    // PQ needs a q that is per-row independent of the window the target will verify, and a host accept path:
++    // the 2-block chain's second block shares its conditioning with the first (not an independent q), and the GPU
++    // sampler accepts point-mass drafts only.
++    const char* pq_off = nullptr;
++    if (!pq_on) pq_off = "STRATA_BW_Q4_SAMPLED_PQ is unset";
++    else if (!(sp.temperature > 0.0f) || !std::isfinite(sp.temperature)) pq_off = "the request's temperature is not positive";
++    else if (df2.chain_enabled()) pq_off = "DFlash2's 2-block chain is on (its rows do not give an independent q)";
++    else if (gpu_sample_on) pq_off = "STRATA_Q4_SPEC_GPU draws point-mass drafts (the host accept path is off)";
++    if (pq_on && pq_off != nullptr) {
++        static bool said_off = false;
++        if (!said_off) {
++            said_off = true;
++            std::fprintf(stderr, "q4-lite: STRATA_BW_Q4_SAMPLED_PQ=1 but PQ is disabled here: %s\n", pq_off);
++        }
++    }
++    const bool pq_draft = pq_on && pq_off == nullptr;
++    // The selector's scores are a real proposal distribution over the same candidates; a pack without a selector (or
++    // PQ_SEL off) keeps the raw draft-head logits.
++    const bool pq_sel = pq_draft && pq_sel_on && df2.has_selector() && df2.d_selector_scores() != nullptr;
++    if (pq_draft && pq_sel_on && !pq_sel) {
++        static bool said_sel = false;
++        if (!said_sel) {
++            said_sel = true;
++            std::fprintf(stderr, "q4-lite: STRATA_BW_Q4_SAMPLED_PQ_SEL=1 but this pack has no candidate selector: "
++                                 "q comes from the draft head's raw top-16\n");
++        }
++    }
++    const float* const q_src = pq_sel ? df2.d_selector_scores() : df2.d_topval();
+     std::vector<float> win_lg, copy;
+     if (!use_gpu_sample) win_lg.resize(static_cast<size_t>(N_max) * static_cast<size_t>(V));
+     std::vector<int> scratch, hist;
+@@ -1724,39 +1853,78 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
+     gpu::SpecGpuSamplerWs gpu_ws;
+     struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
+     int32_t h_tok[8] = {};
++    int32_t h_suf[8] = {};
++    float h_qval[Q4Dflash2::kRows * Q4Dflash2::kProposalK] = {};
++    int32_t h_qtok[Q4Dflash2::kRows * Q4Dflash2::kProposalK] = {};
+     float h_prob[8] = {};
+     int win[16] = {};
+ 
+-    while (made < limit) {
++    while (made < cap) {
+         if (should_stop && should_stop()) break;
+-        if (eng.pos() + 2 > eng.opt.max_ctx || limit - made < 2) {
++        if (eng.pos() + 2 > eng.opt.max_ctx || cap - made < 2) {
+             out_need_plain = true;
+             break;
+         }
+-        const int room = std::min({N_max, limit - made, eng.opt.max_ctx - eng.pos()});
+-        if (!df2.draft_initial(seq.back(), eng.pos(), st, err)) return false;
+-        const int max_nd = std::max(1, std::min(df2.ndraft(), room - 1));
+-        if (cudaMemcpyAsync(h_tok, df2.d_b1_tok(), static_cast<size_t>(max_nd) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+-            cudaMemcpyAsync(h_prob, df2.d_b1_prob(), static_cast<size_t>(max_nd) * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+-            cudaStreamSynchronize(st) != cudaSuccess) {
+-            err = "q4_dflash2_runner: sampled draft D2H failed";
+-            return false;
+-        }
+-        int nd = max_nd;
+-        if (draft_conf > 0.0f) {
+-            float cum = 1.0f;
+-            int keep_d = 0;
+-            while (keep_d < max_nd && cum * h_prob[keep_d] >= draft_conf) {
+-                cum *= h_prob[keep_d++];
++        const int room = std::min({N_max, cap - made, eng.opt.max_ctx - eng.pos()});
++        int nd = 0;
++        bool suffixed = false;
++        if (suffix_on) {
++            // One small D2H (length, matched-context length, up to room-1 proposal tokens) decides the round's source.
++            int32_t suf_len = 0, suf_ctx = 0;
++            const int suf_take = std::max(1, std::min(room - 1, 8));
++            if (cudaMemcpyAsync(&suf_len, suffix_.d_out_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++                cudaMemcpyAsync(&suf_ctx, suffix_.d_out_ctx_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++                cudaMemcpyAsync(h_suf, suffix_.d_out_toks, static_cast<size_t>(suf_take) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++                cudaStreamSynchronize(st) != cudaSuccess) {
++                err = "q4_dflash2_runner: sampled suffix D2H failed";
++                return false;
++            }
++            if (suf_ctx >= suffix_min_ctx && suf_len >= 4) {
++                nd = std::min(static_cast<int>(suf_len), room - 1);
++                while (nd > 1 && !eng.window_ok(nd + 1)) --nd;
++                suffixed = nd >= 4 && eng.window_ok(nd + 1);
++                if (!suffixed) nd = 0;
++                // A copied token the target could never emit (a poisoned index) would poison the window: no round at
++                // all rather than a draft outside [0, V).
++                for (int j = 0; j < nd && suffixed; ++j) {
++                    if (h_suf[j] < 0 || h_suf[j] >= V) { suffixed = false; nd = 0; }
++                }
+             }
+-            nd = std::max(1, keep_d);
+         }
+-        while (nd > 1 && !eng.window_ok(nd + 1)) --nd;
+-        if (!eng.window_ok(nd + 1)) { out_need_plain = true; break; }
++        if (!suffixed) {
++            if (!df2.draft_initial(seq.back(), eng.pos(), st, err)) return false;
++            const int max_nd = std::max(1, std::min(df2.ndraft(), room - 1));
++            const size_t nq = static_cast<size_t>(max_nd) * Q4Dflash2::kProposalK;
++            if (cudaMemcpyAsync(h_tok, df2.d_b1_tok(), static_cast<size_t>(max_nd) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++                cudaMemcpyAsync(h_prob, df2.d_b1_prob(), static_cast<size_t>(max_nd) * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++                (pq_draft && (cudaMemcpyAsync(h_qval, q_src, nq * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++                              cudaMemcpyAsync(h_qtok, df2.d_toptok(), nq * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess)) ||
++                cudaStreamSynchronize(st) != cudaSuccess) {
++                err = "q4_dflash2_runner: sampled draft D2H failed";
++                return false;
++            }
++            // PQ_SEL: the selector's scores follow candidate order, not descending order.  Sort the (score, id) pairs
++            // here, once: the proposal draw and the acceptance then read the same transformed q.
++            if (pq_sel) q4_df2_rows_desc(h_qval, h_qtok, max_nd, Q4Dflash2::kProposalK);
++            // A real draw from q, not the argmax: min(1, p/q) is only the right rule for d ~ q.
++            if (pq_draft) spec_draw_draft_topk_host(h_qval, h_qtok, max_nd, Q4Dflash2::kProposalK, V, pq_temp, sp, rng, h_tok);
++            nd = max_nd;
++            if (draft_conf > 0.0f) {
++                // The window length follows the head's greedy confidence: a heuristic that never touches the law.
++                float cum = 1.0f;
++                int keep_d = 0;
++                while (keep_d < max_nd && cum * h_prob[keep_d] >= draft_conf) {
++                    cum *= h_prob[keep_d++];
++                }
++                nd = std::max(1, keep_d);
++            }
++            while (nd > 1 && !eng.window_ok(nd + 1)) --nd;
++            if (!eng.window_ok(nd + 1)) { out_need_plain = true; break; }
++        }
+ 
+         const int N = nd + 1;
+         win[0] = seq.back();
+-        for (int j = 0; j < nd; ++j) win[1 + j] = h_tok[j];
++        for (int j = 0; j < nd; ++j) win[1 + j] = suffixed ? h_suf[j] : h_tok[j];
+ 
+         const int pos0 = eng.pos();
+         int keep = 1, next_tok = -1;
+@@ -1787,7 +1955,15 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
+         } else {
+             if (!eng.spec_launch(win, N, err, true)) return false;
+             if (!eng.spec_logits(win_lg.data(), N, err)) return false;
+-            spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
++            if (pq_draft && !suffixed) {
++                spec_accept_sampled_pq_host(win_lg.data(), N, V, win, sp, seq, rng, h_qval, h_qtok,
++                                            Q4Dflash2::kProposalK, pq_temp, copy, scratch, hist, keep, next_tok);
++                ++stats.pq_rounds;   // PQ really drew and accepted this round
++                stats.pq_active = true;
++            } else {
++                // Point-mass proposals (a greedy neural draft or a suffix copy) are accepted exactly by u < p(d).
++                spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
++            }
+             if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+         }
+         eng.spec_finish(keep);
+@@ -1796,9 +1972,17 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
+         int32_t emitted[16] = {};
+         for (int j = 1; j <= keep; ++j) emitted[j - 1] = (j < keep) ? win[j] : next_tok;
+         suffix_.ingest_host_dyn(emitted, keep, st);
++        if (suffix_on) suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
+ 
+         ++stats.rounds;
+         stats.tokens += keep;
++        stats.actual_drafted += nd;                     // what this round really proposed, not N_max - 1
++        if (suffixed) { ++stats.suffix_rounds; stats.suffix_drafted += nd; }
++        if (keep > 1) {
++            // keep - 1 drafts were accepted (the last token of a full window is the bonus one), by the source of THIS round
++            if (suffixed) stats.accepted_suffix += keep - 1;
++            else stats.accepted_neural += keep - 1;
++        }
+         if (keep > stats.max_accept) stats.max_accept = keep;
+         bool stopped = false;
+         for (int j = 0; j < keep; ++j) {
+@@ -1806,7 +1990,7 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
+             seq.push_back(t);
+             ++made;
+             if (on_token && !on_token(t)) { stopped = true; break; }
+-            if (made >= limit) { stopped = true; break; }
++            if (made >= cap) { stopped = true; break; }
+         }
+         if (stopped) break;
+     }
+@@ -1838,13 +2022,13 @@ std::string Q4Dflash2::report() const { return kDf2HipMsg; }
+ bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2HipMsg; return false; }
+ void Q4Dflash2Runner::destroy() {}
+ bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
+-bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
++bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, const int&, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
+                                     const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain) {
+     if (out_need_plain) *out_need_plain = false;
+     err = kDf2HipMsg;
+     return false;
+ }
+-bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, int, const SpecSampling&, std::mt19937_64&, int, float,
++bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, const int&, const SpecSampling&, std::mt19937_64&, int, float,
+                                      const std::function<bool(int)>&, const std::function<bool()>&, Stats&, bool& out_need_plain, std::string& err) {
+     out_need_plain = false;
+     err = kDf2HipMsg;
+diff --git i/engine/src/q4lite/q4_dflash2_bw.hpp w/engine/src/q4lite/q4_dflash2_bw.hpp
+index 966dc963..7667226f 100644
+--- i/engine/src/q4lite/q4_dflash2_bw.hpp
++++ w/engine/src/q4lite/q4_dflash2_bw.hpp
+@@ -93,6 +93,19 @@ public:
+     const int32_t* d_chain_active() const { return d_chain_active_; }
+     const int32_t* d_anchor1_tok() const { return d_anchor1_tok_; }
+ 
++    // Draft-head proposal distribution (STRATA_BW_Q4_SAMPLED_PQ): the members `topval_` / `toptok_`, i.e. the
++    // per-row K best candidates of the draft head, descending, filled by draft_initial() / record_round_dev().
++    static constexpr int kProposalK = 16;
++    const float*   d_topval() const { return topval_; }   // [kRows * kProposalK] candidate logits
++    const int32_t* d_toptok() const { return toptok_; }   // [kRows * kProposalK] candidate token ids
++
++    // STRATA_BW_Q4_SAMPLED_PQ_SEL: the candidate selector's own scores over the same candidates (unary + bilinear
++    // adjustment), written by its kernel into one persistent buffer: [kRows * kProposalK], in CANDIDATE order (the
++    // selector does not sort), so a reader must sort each row before building a distribution from it.  Empty (and
++    // `has_selector()` false) for a pack without candidate_selector: use d_topval() there.
++    bool has_selector() const { return has_selector_; }
++    const float* d_selector_scores() const { return d_sel_scores_; }
++
+     std::string report() const;
+ 
+ private:
+@@ -205,6 +218,7 @@ private:
+     uint32_t* topscratch_ = nullptr;    // fallback only
+     float*    topval_     = nullptr;    // [8 * 16]
+     int32_t*  toptok_     = nullptr;    // [8 * 16]
++    float*    d_sel_scores_ = nullptr;  // [kRows * kProposalK]: the selector's own scores (STRATA_BW_Q4_SAMPLED_PQ_SEL)
+ 
+     // Outputs (Block 1 + Block 2)
+     int32_t* d_b1_tok_      = nullptr;  // [8]
+@@ -231,6 +245,16 @@ public:
+         double ms_prefill = 0.0;
+         double ms_decode = 0.0;
+         bool used_cond_loop = false;
++        // Real acceptance telemetry (Wave 8.1): `rounds` alone cannot say how many drafts were really proposed, so the
++        // DONE line's "offered" used to be rounds x (N_max - 1), a number no round ever proposed.
++        int actual_drafted = 0;     // drafts really put in front of the target (wide_N - 1 / cur_N - 1 / nd), summed
++        int accepted_neural = 0;    // accepted drafts of a neural (DFlash2 top-16) window
++        int accepted_suffix = 0;    // accepted drafts of a suffix-copy window (sampled) or a wide suffix round (greedy)
++        int accepted_mixed = 0;     // accepted drafts of a hybrid tree (neural + suffix children): no honest split
++        int suffix_rounds = 0;      // sampled rounds that took their drafts from the suffix index
++        int suffix_drafted = 0;     // the drafts those rounds proposed
++        int pq_rounds = 0;          // rounds that drew their drafts from the top-16 proposal q (STRATA_BW_Q4_SAMPLED_PQ)
++        bool pq_active = false;     // PQ really ran in this request (not merely requested)
+     };
+ 
+     Q4Dflash2Runner() = default;
+@@ -249,7 +273,11 @@ public:
+     // Greedy speculative decoding (m=16 Hybrid Tree + 2-block chained DFlash2 + BwGpuSuffixIndex + Single-Graph / Conditional WHILE Loop).
+     // Note: `out` receives ALL generated tokens starting with `first_tok` (matching q4_main.cpp / SpecDecoder convention).
+     // In `--serve`, `on_token` streams newly accepted tokens (excluding `first_tok`) after each verify round and `should_stop` cancels within one round.
+-    bool decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, int max_new,
++    // `cap` is the LIVE token limit (GEN's max_new, lowered to the thinking budget's hold): it is read again every round,
++    // so a hold that is disarmed by its own </think> inside a round gives the rest of the budget back at once.  A window is
++    // never wider than what is left of it (no round commits past `cap`), and a tail too short for a window returns
++    // NeedPlain one token at a time.
++    bool decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, const int& cap,
+                        const std::vector<int>& stops, int tree_n, float draft_conf,
+                        std::vector<int>& out, Stats& stats, std::string& err,
+                        const std::function<bool(int)>& on_token = nullptr,
+@@ -257,7 +285,12 @@ public:
+                        bool* out_need_plain = nullptr);
+ 
+     // Lossless speculative sampling (temperature > 0 or repetition/presence/frequency penalties) over DFlash2 drafts.
+-    bool decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
++    // Opt-in, both default OFF (STRATA_BW_Q4_SAMPLED_SUFFIX=1: propose a strong suffix copy and skip the neural
++    // draft; STRATA_BW_Q4_SAMPLED_PQ=1: sample the drafts from DFlash2's top-16 q and accept min(1, p/q), with the
++    // residual (p - q)+; STRATA_BW_Q4_SAMPLED_PQ_TD=<float> overrides q's temperature; STRATA_BW_Q4_SAMPLED_PQ_SEL=1
++    // takes q from the candidate selector's own scores).  Both are exact.  `cap` is the live token limit (see
++    // decode_greedy): a round is never wider than what is left of it.
++    bool decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, const int& cap,
+                         const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                         const std::function<bool(int)>& on_token,
+                         const std::function<bool()>& should_stop,
+diff --git i/engine/src/q4lite/q4_mtp.cu w/engine/src/q4lite/q4_mtp.cu
+index 452c1cf4..ea365747 100644
+--- i/engine/src/q4lite/q4_mtp.cu
++++ w/engine/src/q4lite/q4_mtp.cu
+@@ -1577,6 +1577,26 @@ void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>&
+     }
+ }
+ 
++// The shared tail of make_dist / make_draft_dist: min-p (relative to the best candidate, pr[0] == 1), top-p,
++// renormalise so that sum(pr) == 1, d.n = cut.  p and q MUST come out of the same cuts: a draft head that
++// reproduced the target's logits then gives q == p exactly and every proposal is accepted.
++void cut_norm(Dist& d, int n, const SpecSampling& q) {
++    double z = 0;
++    for (int i = 0; i < n; ++i) z += d.pr[i];
++    int cut = n;
++    if (q.min_p > 0.0f) {
++        int c2 = 1;
++        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
++        cut = std::min(cut, c2);
++    }
++    double acc = 0;
++    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
++    double zc = 0;
++    for (int i = 0; i < cut; ++i) zc += d.pr[i];
++    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
++    d.n = cut;
++}
++
+ // the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
+ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d) {
+     const float* lg = lg_in;
+@@ -1602,20 +1622,81 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
+         val[p] = x;
+         d.idx[p] = i;
+     }
+-    double z = 0;
+-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
+-    int cut = n;
+-    if (q.min_p > 0.0f) {
+-        int c2 = 1;
+-        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+-        cut = std::min(cut, c2);
++    for (int i = 0; i < n; ++i) d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature);
++    cut_norm(d, n, q);
++}
++
++// STRATA_BW_Q4_SAMPLED_PQ: the draft head's proposal distribution q over its K candidates (topval_ / toptok_, or the
++// candidate selector's own scores with STRATA_BW_Q4_SAMPLED_PQ_SEL).  Its candidates arrive in descending order and it
++// takes exactly the same cuts as make_dist, renormalised over the K candidates (q == 0 outside them).  With q == p
++// reachable (a perfect draft head) sum_i min(p, q) == 1, i.e. every proposal is accepted.
++//
++// Every candidate must be finite and inside [0, V) and the ids are deduplicated: a poisoned or repeated candidate would
++// leave q unnormalised over distinct tokens and bias the exact min(1, p/q) rule without saying so.  A row that cannot
++// make a distribution leaves d = the point mass on `fallback_tok` and returns false: BOTH the draw and the acceptance
++// check the same row the same way, so an invalid row is a point-mass draft on both sides and a q-draw is never mixed
++// with a point-mass acceptance.
++bool make_draft_dist(const float* val, const int32_t* tok, int K, int V, int fallback_tok, const SpecSampling& q, Dist& d) {
++    int n = 0;
++    bool ok = K > 0 && q.temperature > 0.0f && std::isfinite(q.temperature);
++    for (int i = 0; i < K && n < 64 && ok; ++i) {
++        const float x = val[i];
++        if (!std::isfinite(x)) { ok = false; break; }
++        if (tok[i] < 0 || tok[i] >= V) { ok = false; break; }
++        bool dup = false;
++        for (int j = 0; j < n; ++j) if (d.idx[j] == tok[i]) { dup = true; break; }
++        if (dup) continue;   // a repeated candidate would leave q unnormalised over distinct tokens
++        d.idx[n] = tok[i];
++        d.pr[n] = std::exp((static_cast<double>(x) - val[0]) / q.temperature);
++        ++n;
+     }
+-    double acc = 0;
+-    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+-    double zc = 0;
+-    for (int i = 0; i < cut; ++i) zc += d.pr[i];
+-    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+-    d.n = cut;
++    if (ok && n > 0) {
++        double z = 0;
++        for (int i = 0; i < n; ++i) z += d.pr[i];
++        ok = z > 0.0 && std::isfinite(z);   // no empty or non-finite distribution
++    } else {
++        ok = false;
++    }
++    if (ok) {
++        cut_norm(d, n, q);
++        ok = d.n > 0;
++    }
++    if (ok) return true;
++    d.n = 1;
++    d.idx[0] = (fallback_tok >= 0 && fallback_tok < V) ? fallback_tok : 0;
++    d.pr[0] = 1.0;
++    return false;
++}
++
++// The rejection branch of exact speculative sampling: the normalised residual (p - q)+.  Its total mass is
++// 1 - sum_x min(p(x), q(x)), which is > 0 whenever the draft was rejected; the caller falls back to the point mass
++// only when that mass is not usable (underflowed in double precision, or a poisoned logit).  Every such fallback is
++// counted and the first one is reported: silently drawing from p instead would hide a broken proposal distribution.
++bool draw_residual(const Dist& p, const Dist& q, std::mt19937_64& rng, int& out) {
++    double z = 0;
++    for (int i = 0; i < p.n; ++i) {
++        const double r = p.pr[i] - q.prob_of(p.idx[i]);
++        if (r > 0 && std::isfinite(r)) z += r;
++    }
++    if (!(z > 0.0) || !std::isfinite(z)) {   // strictly positive finite mass: anything else is not a draw
++        static long fallbacks = 0;
++        if (++fallbacks == 1) {
++            std::fprintf(stderr, "q4-lite: STRATA_BW_Q4_SAMPLED_PQ: the residual (p - q)+ had no usable mass (%g); "
++                                 "drawing from p without the draft (counted)\n", z);
++        }
++        return false;
++    }
++    double r = std::uniform_real_distribution<double>(0, z)(rng);
++    int last = -1;
++    for (int i = 0; i < p.n; ++i) {
++        const double res = p.pr[i] - q.prob_of(p.idx[i]);
++        if (!(res > 0) || !std::isfinite(res)) continue;
++        last = p.idx[i];
++        r -= res;
++        if (r <= 0) { out = p.idx[i]; return true; }
++    }
++    out = last >= 0 ? last : p.idx[0];
++    return true;
+ }
+ }  // namespace
+ 
+@@ -1647,6 +1728,63 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
+     next_tok_out = next_tok;
+ }
+ 
++// STRATA_BW_Q4_SAMPLED_PQ: draw one draft token per row from q_j (a real sample, NOT the argmax: with a point
++// mass min(1, p/q) is not the right acceptance rule).  Rows come from the draft head's top-K candidates; a row whose
++// candidates are poisoned (`make_draft_dist` says no) draws its own point mass, which the acceptance side then reads
++// as the point mass it is.
++void spec_draw_draft_topk_host(const float* qval, const int32_t* qtok, int rows, int qk, int V, float q_temp,
++                               const SpecSampling& sp, std::mt19937_64& rng, int* out_tok) {
++    Dist q;
++    SpecSampling qs = sp;
++    qs.temperature = q_temp;
++    for (int r = 0; r < rows; ++r) {
++        const int32_t* row = qtok + static_cast<size_t>(r) * qk;
++        const bool ok = make_draft_dist(qval + static_cast<size_t>(r) * qk, row, qk, V, row[0], qs, q);
++        out_tok[r] = ok ? q.draw(rng) : q.idx[0];
++    }
++}
++
++// Exact Leviathan/Chen speculative sampling: row j accepts its draft d with min(1, p_j(d)/q_j(d)), and the first
++// rejection draws from the residual (p_j - q_j)+.  p_j is the target pipeline of make_dist (temperature, top-k,
++// min-p, top-p, penalties on hist), q_j the draft head's top-K pipeline.  Every step's output is distributed
++// exactly p_j, so the token sequence is distributed exactly as plain sampling from p -- no bias at all.
++// DFlash2's block heads propose positions 1..M in parallel, each from its own conditional given the anchor, so a
++// per-position draw d_j ~ q_j verified sequentially against p_j(.) is exact at every joint step as well.
++void spec_accept_sampled_pq_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
++                                 const std::vector<int>& seq, std::mt19937_64& rng,
++                                 const float* qval, const int32_t* qtok, int qk, float q_temp,
++                                 std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
++                                 int& keep_out, int& next_tok_out) {
++    const int nd = N - 1;
++    int keep = 1, next_tok = -1;
++    Dist dist, prop;
++    SpecSampling qs = sp;          // q takes the target's cuts but its own temperature
++    qs.temperature = q_temp;
++    hist = seq;
++    for (int j = 0; j < nd; ++j) {
++        make_dist(win_lg + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
++        const int d = win[1 + j];
++        make_draft_dist(qval + static_cast<size_t>(j) * qk, qtok + static_cast<size_t>(j) * qk, qk, V, d, qs, prop);
++        const double pd = dist.prob_of(d);
++        const double qd = prop.prob_of(d);
++        const double a = qd > 0.0 ? std::min(1.0, pd / qd) : 0.0;   // q(d) == 0: the draft is impossible under q, reject
++        const double u = std::uniform_real_distribution<double>(0, 1)(rng);
++        if (u < a) {
++            ++keep;
++            hist.push_back(d);
++            continue;
++        }
++        if (!draw_residual(dist, prop, rng, next_tok)) next_tok = dist.draw(rng, d);   // (p - q)+ underflowed
++        break;
++    }
++    if (next_tok < 0) {
++        make_dist(win_lg + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
++        next_tok = dist.draw(rng);
++    }
++    keep_out = keep;
++    next_tok_out = next_tok;
++}
++
+ 
+ // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
+ SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
+diff --git i/engine/src/q4lite/q4_mtp.hpp w/engine/src/q4lite/q4_mtp.hpp
+index 16156abf..0b15ce3f 100644
+--- i/engine/src/q4lite/q4_mtp.hpp
++++ w/engine/src/q4lite/q4_mtp.hpp
+@@ -111,6 +111,26 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
+                               std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
+                               int& keep_out, int& next_tok_out);
+ 
++// STRATA_BW_Q4_SAMPLED_PQ: exact (Leviathan/Chen) speculative sampling when the drafter can hand over a real
++// proposal distribution instead of a greedy point mass.  `qval` / `qtok` are the draft head's K candidate logits
++// and ids per row (row-major [rows][K], descending order, e.g. DFlash2's topval_ / toptok_, or the candidate
++// selector's own scores with STRATA_BW_Q4_SAMPLED_PQ_SEL), V bounds every id.
++// spec_draw_draft_topk_host samples one draft per row from q_j = the same temperature / min-p / top-p cuts applied
++// to those K candidates (giving q the target's cuts keeps q -> p for a good draft head, i.e. acceptance -> 1);
++// spec_accept_sampled_pq_host then accepts row j with min(1, p_j(d) / q_j(d)) and, on the first rejection, draws
++// from the residual (p_j - q_j)+.  The emitted distribution equals plain sampling from p exactly.
++// A row whose candidates are not a usable distribution (a non-finite score, an id outside [0, V), an empty set after
++// dedup) is a point mass on the draft itself on BOTH sides: the rule never mixes a q-draw with a point-mass accept.
++// q_temp is q's own softmax temperature (Draft2's head IS the target's lm_head, so its logits are in the target's
++// scale and q_temp = sp.temperature is the right default); STRATA_BW_Q4_SAMPLED_PQ_TD overrides it for a sweep.
++void spec_draw_draft_topk_host(const float* qval, const int32_t* qtok, int rows, int qk, int V, float q_temp,
++                               const SpecSampling& sp, std::mt19937_64& rng, int* out_tok);
++void spec_accept_sampled_pq_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
++                                 const std::vector<int>& seq, std::mt19937_64& rng,
++                                 const float* qval, const int32_t* qtok, int qk, float q_temp,
++                                 std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
++                                 int& keep_out, int& next_tok_out);
++
+ 
+ // The cycle as an object (CLI loops and --serve).  One per engine + drafter.  The caller prefills with Q4Engine::forward chunk by chunk and calls chunk() after each non-last chunk
+ // (next_tok = the first token of the next chunk) and start() after the last one's forward, once the first token is known; the drafter's rows need the engine's streams of that
+diff --git i/engine/src/q4lite/q4_serve.hpp w/engine/src/q4lite/q4_serve.hpp
+index 7526428c..dac5d23e 100644
+--- i/engine/src/q4lite/q4_serve.hpp
++++ w/engine/src/q4lite/q4_serve.hpp
+@@ -4,13 +4,16 @@
+ // tool-call parsing and the HTTP APIs stay in Python (ids in, ids out): the engine has no tokenizer.
+ //
+ //   stdout, at start:      INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=... layers=40 vocab=248320 chunk=N session_reuse=1 tier=A|B|C
+-//                          vram_ranks=N host_ranks=N ... spec=off images=0 loop=0       then exactly one      READY <max_context> stop
+-//   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N pen_from=N] id,id,...
++//                          vram_ranks=N host_ranks=N ... spec=off images=0 loop=0       then exactly one      READY <max_context> stop hold
++//   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N pen_from=N hold=N:ID] id,id,...
+ //                          (Ling's keys plus min_p / penalty_* / pen_from of the Flash-Next engine; `thinking`, pcie_frac, spec_min_p, prefill_pipe are accepted and ignored;
+-//                          image=<path> is refused with ERR image: the picture reader is not built yet.)
++//                          image=<path> is refused with ERR image: the picture reader is not built yet.  hold=N:ID is the thinking budget's cut, written by the
++//                          server from its own budget and never by a client: this pass stops after N tokens unless ID -- the token that ends the constraint -- is
++//                          emitted first, in which case the hold is simply over and the pass runs on to max_new.)
+ //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
++//                          SPEC df2=1 rounds=N actual_drafted=N accepted_neural=N accepted_suffix=N accepted_mixed=N suffix_rounds=N suffix_drafted=N pq_rounds=N pq_active=0|1
+ //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
+-//                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
++//                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|hold|cancel|nonfinite> <accepted> <offered> <reused> 0 0
+ //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
+ //   errors:                ERR <text>   (a bad request line: the engine stays up; a failed forward: ERR forward: ... and exit 1)
+ //
+@@ -152,6 +155,10 @@ struct GenReq {
+     bool has_image = false;
+     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
+     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
++    // GEN hold=N:ID (the thinking budget's hold, written by terminal/serve/server.py from its own budget and never by a
++    // client: see HOLD_KEY there): stop this pass after N generated tokens unless ID is emitted first.  ID is the
++    // token that ends the constraint (</think>), and it is never suppressed: emitting it just ends the hold.
++    int hold_n = 0, hold_id = -1;
+     std::vector<int> ids;
+     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+ };
+@@ -170,8 +177,9 @@ inline std::string pct_decode(const std::string& s) {
+     return o;
+ }
+ 
+-// "GEN <max_new> [k=v ...] <ids>"
+-inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
++// "GEN <max_new> [k=v ...] <ids>".  `vocab` bounds hold's token id (0: this serve loop does not hold, so the key is
++// refused instead of being accepted and ignored).
++inline bool parse_gen(const std::string& line, GenReq& r, std::string& err, int vocab = 0) {
+     std::vector<std::string> w;
+     size_t i = 0;
+     while (i < line.size()) {
+@@ -212,6 +220,23 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
+         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
+         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
+         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
++        else if (key == "hold") {
++            // hold=N:ID, strictly: N > 0 (the tokens this pass may still generate), 0 <= ID < V (the token that ends the
++            // constraint), no sign, no trailing garbage, no overflow.  Only a serve loop that advertises `hold` in its
++            // READY takes it.
++            if (vocab <= 0) { err = "unsupported key hold"; return false; }
++            const size_t colon = val.find(':');
++            if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) { err = "bad hold (hold=N:ID)"; return false; }
++            const std::string ns = val.substr(0, colon), is = val.substr(colon + 1);
++            char* ne = nullptr;
++            const long hn = std::strtol(ns.c_str(), &ne, 10);
++            if (ne == ns.c_str() || *ne || hn <= 0 || hn > (1L << 24)) { err = "bad hold N (1..16777216)"; return false; }
++            char* ie = nullptr;
++            const long hid = std::strtol(is.c_str(), &ie, 10);
++            if (ie == is.c_str() || *ie || hid < 0 || hid >= vocab) { err = "bad hold ID (0.." + std::to_string(vocab - 1) + ")"; return false; }
++            r.hold_n = static_cast<int>(hn);
++            r.hold_id = static_cast<int>(hid);
++        }
+         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
+         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
+         else {
+@@ -340,6 +365,39 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
+ 
+ }  // namespace serve_detail
+ 
++// GEN hold=N:ID (the thinking budget's hold, written by terminal/serve/server.py from its own budget and never by a
++// client: see HOLD_KEY there): stop this pass after N generated tokens unless ID is emitted first.  ID is the token that
++// ends the constraint (</think>) and it is never suppressed: emitting it ends the hold and the pass runs on to
++// hard_limit, exactly as it did before the hold existed.  The cut is reported as DONE ... hold only when the pass is
++// still armed, N was reached, and N is below hard_limit (a tie is an ordinary "length").
++struct HoldBudget {
++    int hard_limit = 0;   // what max_new and the context allow: immutable
++    int cap = 0;          // the live limit of the pass (min(hard_limit, N) while armed)
++    int id = -1;          // the token that ends the constraint
++    int made = 0;         // tokens emitted by this pass
++    bool armed = false;
++
++    void init(int hard, int hold_n, int hold_id) {
++        hard_limit = hard;
++        id = hold_id;
++        made = 0;
++        armed = hold_n > 0;
++        cap = armed ? std::min(hard_limit, hold_n) : hard_limit;
++    }
++    // Ends the hold when `tok` IS its token.  Separate from note() because two of the runners below (the sampled
++    // window and MTP) append to the history and advance `made` themselves: they must be able to disarm the hold
++    // without counting the token a second time.
++    void disarm(int tok) {
++        if (armed && tok == id) { armed = false; cap = hard_limit; }
++    }
++    void note(int tok) {   // one token was emitted and NOT recorded by a runner (the plain path, the greedy tree)
++        ++made;
++        disarm(tok);
++    }
++    bool reached() const { return made >= cap; }
++    const char* finish() const { return (armed && reached() && cap < hard_limit) ? "hold" : "length"; }
++};
++
+ // The serve loop; the engine is initialised (model loaded) and idle.  Returns the process exit code.
+ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+     using namespace serve_detail;
+@@ -367,7 +425,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+           df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
+           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
+           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
+-    proto("READY %d stop", max_ctx);
++    proto("READY %d stop hold", max_ctx);   // `hold`: GEN accepts hold=N:ID (the thinking budget's own cut; server.py's can_hold)
+ 
+     LineInput in;
+     in.start();
+@@ -376,6 +434,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
+     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
+     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
++    // The drafter's DFlash2 KV ring holds valid rows for exactly the positions [df2_lo, df2_hi) and nothing else.  It is
++    // fed by ingest_taps only -- the single-token CUDA-graph forward the plain tail uses captures no tap -- so a plain
++    // tail leaves the positions it fed without a row.  `df2_lo > 0` means the ring was dropped (O(1) epoch bump, every
++    // older row is masked out of the attention) and re-filled from that position on: a RESUME never drafts from a hole.
++    int df2_lo = 0;
++    int df2_hi = 0;
++    constexpr int kDf2UsableRing = 64;   // valid rows a drafter needs behind the current position to be worth a round
+     std::vector<float> lg;
+     std::vector<int> cnt;
+     if (spec && cfg.lookup.enabled()) {
+@@ -390,7 +455,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+         if (line.empty()) continue;
+         GenReq q;
+         std::string perr;
+-        if (!parse_gen(line, q, perr)) {
++        if (!parse_gen(line, q, perr, V)) {
+             proto("ERR %s", perr.c_str());
+             continue;
+         }
+@@ -417,7 +482,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
+         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
+         const int room = max_ctx - T0 - 1;
+-        const int limit = std::min(q.max_new, std::max(0, room));
++        const int hard_limit = std::min(q.max_new, std::max(0, room));   // what max_new and the context allow: never changes
+         const double t_req = now_s();
+         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
+         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+@@ -435,10 +500,21 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+             if (df2_dev) df2_dev->reset(E.stream());
+             if (df2_run) df2_run->reset_suffix(E.stream());
+             fed = 0;
+-        } else if (df2_run) {
+-            // Re-sync rolling GPU suffix index to the exact reused prefix [0 .. start)
+-            df2_run->reset_suffix(E.stream());
+-            df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
++            df2_lo = df2_hi = 0;
++        } else {
++            // The drafter only ever covers a contiguous [df2_lo, df2_hi): if the resident prefix this request reuses
++            // does not end exactly where the ring does, the request that ended in a plain tail (or in a picture) left
++            // positions with no row.  Drop the ring -- the epoch bump invalidates every stale tag in O(1), so nothing
++            // old is read -- and let this request's own prefill re-fill it from `start` with fresh taps.
++            if (df2_dev && df2_hi != start) {
++                df2_dev->reset(E.stream());
++                df2_lo = df2_hi = start;
++            }
++            if (df2_run) {
++                // Re-sync rolling GPU suffix index to the exact reused prefix [0 .. start)
++                df2_run->reset_suffix(E.stream());
++                df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
++            }
+         }
+         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
+         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
+@@ -471,6 +547,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                     return 1;
+                 }
+                 if (df2_run) df2_run->ingest_suffix_host(q.ids.data() + done, n, E.stream());
++                df2_hi = done + n;   // the chunk starts exactly where the ring ended: still one contiguous run
+             }
+             if (spec && !mm_req) {
+                 if (last) { last_off = done; last_n = n; }
+@@ -492,14 +569,41 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+             continue;
+         }
+ 
+-        // ---- decode
+-        int made = 0;
++        // ---- decode.  The thinking budget's hold (hold=N:ID) is one state machine for every path below: the runners get
++        // `cap` by reference (it moves the moment ID is emitted) and `made` is theirs to advance through emit_tok.
++        HoldBudget hold;
++        hold.init(hard_limit, q.hold_n, q.hold_id);
++        int& made = hold.made;
++        const int& cap = hold.cap;
+         long spec_offered = 0, spec_accepted = 0;
++        Q4Dflash2Runner::Stats df2_all;   // every DF2 round of this request, for DONE's accepted/offered and the SPEC breakdown
++        int df2_rounds = 0;
+         SpecStats sstats;   // this request's rounds: DONE reports offered / accepted drafts, SPEC the window statistics
+         bool have_stats = false;
+         const char* finish = "length";
+         const double t1 = now_s();
+-        while (made < limit) {
++        // ONE place where a generated token leaves the engine, whichever path made it (plain, a greedy tree, a sampled
++        // window, MTP): T line, then the hold's own bookkeeping, then EOS / STOP.  Returns false when the pass is over.
++        //
++        // The COUNTING is not shared, because not every path leaves the history to this loop: decode_sampled() appends
++        // to `seq` (= tok) and ++makes `made`, and so does SpecDecoder::decode(), and each then calls its callback for
++        // the token it already recorded.  Their callback is note_tok(), which only prints, disarms and checks EOS/STOP.
++        // The plain path and decode_greedy()'s tree (whose `out` is a private copy) leave the token to emit_tok(),
++        // which records and counts it exactly once.  Using the same lambda for everything doubles `made` and the
++        // history on the sampled and MTP paths.
++        auto note_tok = [&](int t) -> bool {   // the runner recorded `t` itself: print it and let the hold see it
++            proto("T %d", t);
++            hold.disarm(t);   // no cut and no suppression: emitting its token just ends the hold
++            if (is_eos(t)) { finish = "stop"; return false; }
++            if (in.stop.load()) { finish = "cancel"; return false; }
++            return true;
++        };
++        auto emit_tok = [&](int t) -> bool {   // this loop records `t`, and only here
++            tok.push_back(t);
++            hold.note(t);   // counts it, and ends the hold when this IS its token (the note_tok disarm is then a no-op)
++            return note_tok(t);
++        };
++        while (made < cap) {
+             int next = -1;
+             if (dev_pick) {
+                 if (dev_tok < 0 || dev_tok >= V || !E.last_argmax_finite()) { finish = "nonfinite"; break; }
+@@ -509,13 +613,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 apply_penalties(lg.data(), V, q, tok, cnt);
+                 next = pick(lg.data(), V, q, rng);
+             }
+-            tok.push_back(next);
+-            ++made;
+-            proto("T %d", next);
+-            if (is_eos(next)) { finish = "stop"; break; }
+-            if (in.stop.load()) { finish = "cancel"; break; }
+-            if (made >= limit) break;
+-            if (df2_run && df2_dev && !mm_req && made == 1) {
++            if (!emit_tok(next)) break;
++            if (made >= cap) break;
++            if (df2_run && df2_dev && !mm_req && made == 1 && E.pos() - df2_lo >= kDf2UsableRing) {
+                 const bool sampled = q.temperature > 0.0f || q.has_penalty();
+                 Q4Dflash2Runner::Stats df2_st;
+                 bool need_plain = false;
+@@ -525,53 +625,47 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 };
+                 if (!sampled && E.window_ok(cfg.df2_tree_n)) {
+                     std::vector<int> df2_out;
+-                    auto on_tok = [&](int dt) -> bool {
+-                        tok.push_back(dt);
+-                        ++made;
+-                        proto("T %d", dt);
+-                        if (is_eos(dt)) { finish = "stop"; return false; }
+-                        if (in.stop.load()) { finish = "cancel"; return false; }
+-                        return true;
+-                    };
+-                    if (!df2_run->decode_greedy(E, *df2_dev, next, limit, cfg.eos, cfg.df2_tree_n, cfg.draft_conf,
++                    auto on_tok = [&](int dt) -> bool { return emit_tok(dt); };
++                    if (!df2_run->decode_greedy(E, *df2_dev, next, cap, cfg.eos, cfg.df2_tree_n, cfg.draft_conf,
+                                                 df2_out, df2_st, err, on_tok, on_stop, &need_plain)) {
+                         proto("ERR dflash2: %s", err.c_str());
+                         return 1;
+                     }
+-                    spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, cfg.df2_tree_n - 1);
+-                    spec_accepted += std::max<long>(0, static_cast<long>(df2_out.size()) - 1 - df2_st.rounds);
+                 } else {
+                     SpecSampling sp;
+                     sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                     sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+-                    auto on_tok_sampled = [&](int dt) -> bool {
+-                        proto("T %d", dt);
+-                        if (is_eos(dt)) { finish = "stop"; return false; }
+-                        if (in.stop.load()) { finish = "cancel"; return false; }
+-                        return true;
+-                    };
++                    auto on_tok_sampled = [&](int dt) -> bool { return note_tok(dt); };   // decode_sampled owns the history
+                     const int s_n = std::max(2, std::min(8, cfg.df2_tree_n));
+-                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf,
++                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, cap, sp, rng, s_n, cfg.draft_conf,
+                                                  on_tok_sampled, on_stop, df2_st, need_plain, err)) {
+                         proto("ERR dflash2: %s", err.c_str());
+                         return 1;
+                     }
+-                    spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, s_n - 1);
+-                    spec_accepted += std::max<long>(0, static_cast<long>(df2_st.tokens) - df2_st.rounds);
+                 }
++                // The drafts this request really put in front of the target and the ones it accepted (Wave 8.1: the DONE
++                // line's offered used to be rounds x (N - 1), a number no round ever proposed).
++                spec_offered += df2_st.actual_drafted;
++                spec_accepted += df2_st.accepted_neural + df2_st.accepted_suffix + df2_st.accepted_mixed;
++                df2_rounds += df2_st.rounds;
++                df2_all.actual_drafted += df2_st.actual_drafted;
++                df2_all.accepted_neural += df2_st.accepted_neural;
++                df2_all.accepted_suffix += df2_st.accepted_suffix;
++                df2_all.accepted_mixed += df2_st.accepted_mixed;
++                df2_all.suffix_rounds += df2_st.suffix_rounds;
++                df2_all.suffix_drafted += df2_st.suffix_drafted;
++                df2_all.pq_rounds += df2_st.pq_rounds;
++                df2_all.pq_active = df2_all.pq_active || df2_st.pq_active;
+                 fed = E.pos();
+-                if (!need_plain || made >= limit || std::string(finish) != "length") break;
+-                const int pos0 = E.pos();
++                df2_hi = fed;   // every round ingested the taps of what it kept: the ring ends here
++                if (!need_plain || made >= cap || std::string(finish) != "length") break;
++                // a tail too short for a window (or a hold that has less room than one): feed the pending token and
++                // finish one token at a time, exactly up to `cap`
+                 dev_tok = -1;
+                 if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                     proto("ERR forward: %s", err.c_str());
+                     return 1;
+                 }
+-                if (!df2_dev->ingest_taps(E.taps_dev(), 1, pos0, E.stream(), err)) {
+-                    proto("ERR dflash2: %s", err.c_str());
+-                    return 1;
+-                }
+-                df2_run->ingest_suffix_host(&tok.back(), 1, E.stream());
+                 fed = E.pos();
+                 continue;
+             }
+@@ -582,14 +676,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
+                 have_stats = true;
++                // MTP takes the hold's value by copy (its rounds read `limit` once and its windows never overrun it): a
++                // hold disarmed inside one of its windows is finished one token at a time below.
++                const int mtp_cap = cap;
+                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
+-                    !spec->decode(tok, made, limit, sp, rng,
+-                                  [&](int t) {
+-                                      proto("T %d", t);
+-                                      if (is_eos(t)) { finish = "stop"; return false; }
+-                                      if (in.stop.load()) { finish = "cancel"; return false; }
+-                                      return true;
+-                                  },
++                    !spec->decode(tok, made, mtp_cap, sp, rng,
++                                  [&](int t) { return note_tok(t); },   // SpecDecoder::decode owns the history
+                                   [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
+                     proto("ERR mtp: %s", err.c_str());
+                     return 1;
+@@ -597,8 +689,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 for (int j = 0; j < 8; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // MTP windows (the default path: unchanged) ...
+                 spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
+                 fed = E.pos();
+-                if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
+-                // no room for another window: feed the pending token and finish one token at a time
++                // No room for another window -- or its own </think> came out inside the window and the rest of the
++                // budget is still there: feed the pending token and carry on one token at a time.
++                if (end != SpecDecoder::DecodeEnd::NeedPlain && (hold.armed || made >= cap || std::string(finish) != "length")) break;
+                 dev_tok = -1;
+                 if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                     proto("ERR forward: %s", err.c_str());
+@@ -612,12 +705,21 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 proto("ERR forward: %s", err.c_str());
+                 return 1;
+             }
++            // A greedy DFlash2 pass that ended in a hold tail (or short of a window) finishes here, one plain token at a
++            // time.  The single-token CUDA-graph forward captures NO tap (df2_capture_tap only runs on the eager
++            // prefill / verify paths), so E.taps_dev() still holds the previous chunk's rows: ingesting those at
++            // `plain_pos` would write someone else's activations into the drafter's ring and the NEXT request -- which
++            // RESUME reuses and whose drafts come from that ring -- would draft from a hole filled with stale data.
++            // Nothing is ingested here: the ring ends where the last real tap ended (df2_hi, tracked above) and the next
++            // request drops whatever is left of it before it drafts.  The suffix index needs no write either: RESUME
++            // rebuilds it from `history` (q.ids[0 .. start)) before any round runs.
+             fed = E.pos();
+         }
+         const double decode_ms = (now_s() - t1) * 1000.0;
+         if (std::string(finish) == "nonfinite") {
+             tok.clear();
+             fed = 0;
++            df2_lo = df2_hi = 0;
+             E.reset();
+             if (spec) spec->reset();
+             if (df2_dev) df2_dev->reset(E.stream());
+@@ -632,6 +734,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+             for (int j = 0; j < 8 && sstats.tried[j] > 0; ++j) d += (j ? "," : "") + std::to_string(sstats.accepted[j]) + "/" + std::to_string(sstats.tried[j]);
+             proto("SPEC2 depth=%s", d.c_str());
+         }
++        // The hold's cut, and only that: still armed (its token never came), N reached, and N below what max_new and the
++        // context allow (a tie with hard_limit is an ordinary "length").  EOS, STOP and non-finite keep their meaning.
++        if (std::string(finish) == "length" && std::string(hold.finish()) == "hold") finish = "hold";
++        if (df2_rounds > 0)   // additive diagnostic: the positional DONE schema below is unchanged
++            proto("SPEC df2=1 rounds=%d actual_drafted=%d accepted_neural=%d accepted_suffix=%d accepted_mixed=%d "
++                  "suffix_rounds=%d suffix_drafted=%d pq_rounds=%d pq_active=%d",
++                  df2_rounds, df2_all.actual_drafted, df2_all.accepted_neural, df2_all.accepted_suffix,
++                  df2_all.accepted_mixed, df2_all.suffix_rounds, df2_all.suffix_drafted, df2_all.pq_rounds,
++                  df2_all.pq_active ? 1 : 0);
+         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
+               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
+         proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);
+diff --git i/terminal/serve/server.py w/terminal/serve/server.py
+index 74a9c4e1..a6875954 100644
+--- i/terminal/serve/server.py
++++ w/terminal/serve/server.py
+@@ -154,6 +154,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
+     prompt_tokens_seen,
+     request_stats,
+     request_timings,
++    spec_fields,
+     slot_filename_problem,
+     slot_save_dir,
+     stop_strings,
+@@ -894,6 +895,7 @@ class StrataEngine:
+         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
+         self.q4s_engine = qwen4_kind.is_strata_q4_exe(exe)       # the standalone strata-q4-lite (serve/qwen4_kind.py): Qwen4's .strata builds, the Ling line protocol, its own GEN keys, no logprobs / logit bias
+         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
++        self.spec = {}                   # the last pass's SPEC line (Wave 8.1: the speculative acceptance breakdown)
+         self.session_save_reclaim = '--session-save-reclaim' in args
+         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.q4s_engine) and k == "--model")}
+         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
+@@ -1437,6 +1439,8 @@ class StrataEngine:
+                     self.last[key] = int(value)
+                 except ValueError:
+                     pass
++        if self.spec:                                     # Wave 8.1: the SPEC line before this DONE is this pass's
++            self.last["spec"] = self.spec
+ 
+     @contextlib.contextmanager
+     def _exclusive_control(self):
+@@ -1553,6 +1557,13 @@ class StrataEngine:
+                 keys += f" loop_cd_thinking={1 if lct else 0}"
+             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (strata-q4-lite --vision), one key each, in prompt order, ONE <|image_pad|> per picture in the ids
+                 keys += " image=" + ling32_kind.encode_path(p)
++            # the thinking budget's hold (HOLD_KEY): the engine advertises `hold` in its READY, then cuts the pass itself at
++            # the budget instead of the server re-sending a prompt it has already read.  Written by the server from its own
++            # budget and the </think> id -- never by a client (the callers strip a client's HOLD_KEY before this).
++            hold = sampling.get(HOLD_KEY)
++            if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
++                    and hold[0] > 0 and hold[1] >= 0):
++                keys += f" hold={hold[0]}:{hold[1]}"
+             return keys
+         if ling32:
+             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
+@@ -2335,7 +2346,7 @@ class StrataEngine:
+         def leg_keys() -> str:
+             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
+             once </think> is in `out` the hold is over and no key goes."""
+-            if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
++            if isinstance(hold, tuple) and len(hold) == 2 and hold[1] >= 0 and hold[1] not in out and hold[0] > len(out):
+                 return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+             return keys0
+         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+@@ -2925,6 +2936,7 @@ class StrataEngine:
+         self.progress, self.progress_ms, self.reused = None, 0, 0
+         self.prefill_tok_s_mean = None
+         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
++        self.spec = {}                   # Wave 8.1: this pass's SPEC line (before its DONE)
+         lines_q, stop_line = self.lines, "STOP\n"
+         proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
+         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
+@@ -3032,6 +3044,8 @@ class StrataEngine:
+                         pass
+                 elif line.startswith("STAT "):             # Ling-3.2-Air: the lookahead hit rate, bytes per token, tok/s of the request (ling32_kind.parse_stat)
+                     self.stat = ling32_kind.parse_stat(line)
++                elif line.startswith("SPEC "):             # Wave 8.1: the speculative acceptance breakdown of this pass (additive, key=value)
++                    self.spec = spec_fields(line)
+                 elif line.startswith("DONE"):
+                     self._parse_done(line)
+                     done = True
+@@ -3078,6 +3092,8 @@ class StrataEngine:
+                         break
+                     if line.startswith("STAT "):
+                         self.stat = ling32_kind.parse_stat(line)
++                    if line.startswith("SPEC "):           # the drain reads the same lines: keep the pass's breakdown too
++                        self.spec = spec_fields(line)
+                     if line.startswith("DONE"):
+                         self._parse_done(line)
+                         break
+@@ -4673,7 +4689,8 @@ class Service:
+         # since the server started (the Monitor's totals, issue #35)
+         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
+                        "prompt_ms": 0.0, "decode_ms": 0.0,
+-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
++                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
++                       "spec": {}}                  # Wave 8.1: the SPEC breakdowns, summed per field
+         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
+         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
+         # llama.cpp averages them over the window between two scrapes (#2341).
+@@ -5875,6 +5892,20 @@ class Service:
+              t.get("tool_args_repaired", 0)),
+             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
+         ]
++        # Wave 8.1: the acceptance breakdown the engine reports in its SPEC line, one counter per field and only when it
++        # reported it (an engine that prints none adds nothing, and no existing name changes meaning)
++        spec = t.get("spec") or {}
++        for key, help_ in (("actual_drafted", "Draft tokens really offered to the target"),
++                           ("accepted_neural", "Draft tokens accepted in a neural (DFlash2 top-16) window"),
++                           ("accepted_suffix", "Draft tokens accepted from a suffix copy"),
++                           ("accepted_mixed", "Draft tokens accepted in a hybrid tree"),
++                           ("suffix_rounds", "Sampled rounds that proposed from the suffix index"),
++                           ("suffix_drafted", "Draft tokens those suffix rounds proposed"),
++                           ("pq_rounds", "Rounds that drew their drafts from the top-16 proposal q"),
++                           ("pq_active", "Requests in which exact proposal acceptance ran")):
++            value = spec.get(key)
++            if isinstance(value, (int, float)) and not isinstance(value, bool):
++                rows.append((f"strata:spec_{key}_total", "counter", help_, value))
+         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
+         cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+         rows += [
+@@ -7101,7 +7132,9 @@ class Service:
+                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
+                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
+                                 "drafts_offered": last.get("drafts_offered"),
+-                                "drafts_accepted": last.get("drafts_accepted")})
++                                "drafts_accepted": last.get("drafts_accepted"),
++                                # Wave 8.1: the engine's SPEC breakdown of this request (None: an engine that prints none)
++                                "spec": last.get("spec") or None})
+                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
+                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
+                             self.history.append(record)
+@@ -7115,6 +7148,14 @@ class Service:
+                                 t["decode_ms"] += last.get("decode_ms") or 0.0
+                                 t["drafts_offered"] += last.get("drafts_offered") or 0
+                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
++                                spec = last.get("spec")      # Wave 8.1: the acceptance breakdown, summed since the start
++                                if isinstance(spec, dict):
++                                    acc = t.setdefault("spec", {})
++                                    for k, v in spec.items():
++                                        if isinstance(v, bool):
++                                            acc[k] = bool(acc.get(k)) or v
++                                        elif isinstance(v, (int, float)):
++                                            acc[k] = acc.get(k, 0) + v
+                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
+                                 self.latencies.observe(ft0 - started if ft0 else None, n,
+                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
+diff --git i/terminal/serve/server_parts/core.py w/terminal/serve/server_parts/core.py
+index aef8cb96..65e95652 100644
+--- i/terminal/serve/server_parts/core.py
++++ w/terminal/serve/server_parts/core.py
+@@ -428,6 +428,55 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
+                if last.get("drafts_offered") is not None else {})}
+ 
+ 
++def spec_fields(line: str) -> dict:
++    """One `SPEC ...` line of the engine (Wave 8.1: the acceptance breakdown of a speculative request).
++
++    `SPEC` is additive and every field is key=value, so an engine newer than this server adds fields and this reads them
++    without a positional schema to break: an integer stays an int, a float becomes a float, anything else the raw text
++    (the older MTP line's `depth=3/7,6/7` is kept as it is).  An empty dict means the line said nothing usable.
++    """
++    out: dict = {}
++    for field in line.split()[1:]:
++        key, eq, value = field.partition("=")
++        if not eq or not key:
++            continue
++        try:
++            out[key] = int(value)
++        except ValueError:
++            try:
++                out[key] = float(value)
++            except ValueError:
++                out[key] = value
++    return out
++
++
++SPEC_FLAGS = ("df2", "pq_active")   # the SPEC fields that say "this happened", never "how many times"
++
++
++def spec_totals(segments: list[dict]) -> dict:
++    """A request's `SPEC` breakdown summed over its passes (a thinking-budget wrap-up is a second pass of one request).
++
++    The counters are summed.  The flag fields (`df2`, `pq_active`) are not: the engine prints them as 0/1 integers, so two
++    passes of one request would otherwise report 2 -- that is counting passes as requests.  They are combined with `max`,
++    which is the flag's own meaning and keeps the engine's type.  A field some pass omitted is simply not added.
++    """
++    total: dict = {}
++    for segment in segments:
++        spec = segment.get("spec")
++        if not isinstance(spec, dict):
++            continue
++        for key, value in spec.items():
++            if key in SPEC_FLAGS and isinstance(value, (int, float)) and not isinstance(value, bool):
++                total[key] = max(total.get(key, 0), value)       # a flag: one pass having run it is the whole answer
++            elif isinstance(value, bool):                        # pq_active: true once any pass ran PQ
++                total[key] = bool(total.get(key)) or value
++            elif isinstance(value, (int, float)):
++                total[key] = total.get(key, 0) + value
++            else:                                                # a text field (SPEC2's depth list): kept, not summed
++                total.setdefault(key, value)
++    return total
++
++
+ def request_stats(segments: list[dict]) -> dict:
+     """Keep input/cache accounting at the original API boundary and total native work across continuations."""
+     if not segments:
+@@ -444,6 +493,11 @@ def request_stats(segments: list[dict]) -> dict:
+             result[key] = None
+         elif any(segment.get(key) is not None for segment in segments):
+             result[key] = sum(segment.get(key) or 0 for segment in segments)
++    spec = spec_totals(segments)     # the engine's SPEC breakdown, per pass summed (absent: an engine that prints none)
++    if spec:
++        result["spec"] = spec
++    else:
++        result.pop("spec", None)
+     return result
+ 
+ 

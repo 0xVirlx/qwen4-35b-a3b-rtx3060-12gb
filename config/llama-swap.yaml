@@ -1,14 +1,18 @@
-# llama-swap configuration — verified in production on 2026-12-12 (wave 7).
+# llama-swap configuration — verified in production on 2026-12-12 (wave 8.1 A3).
 #
 # This is the configuration that was live on the reference machine at the end of the
-# 2026-12-12 experiment (see benchmarks/results.md, section 9.12). Two profiles:
+# 2026-12-12 experiment (see benchmarks/results.md, section 9.15). Two profiles:
 #
-#   qwen4-gsq-256k   one slot x 262144 ctx, served by Strata v0.2.29 (engine 0.1.78,
-#                    wave-7 build 7db50583) on the StrategyCompact file with DFlash2
-#                    drafting, preloaded at startup, ttl 0, 95.7 % of the expert bytes
-#                    on the card (7884 of 8189), 938-1061 tok/s prefill, 104.6 tok/s
-#                    decode single-stream at a 2k prompt, 57.4 tok/s at 235k,
-#                    295-319 MiB NVML free across a real vision call (results.md 9.12)
+#   qwen4-gsq-256k   one slot x 262144 ctx, served by Strata 0.1.78 wave-8.1 build
+#                    (7db50583 + patches/strata-wave81.patch) on the StrategyCompact file
+#                    with DFlash2 drafting, --chunk 512, preloaded at startup, ttl 0,
+#                    arm A3 (suffix index at ctx>=6 + PQ selector on the sampled path).
+#                    Engine-timed 6-probe A/B: s1 80.2, s2 134.3, s3 (temp 1.0, 4k code)
+#                    144.6 +-8.9, s4 70.2, s5 65.4, s6 (16k) 66.4, probe-mean 93.5
+#                    against 88.8 for the switch-off control. Live through this gateway
+#                    s3 lands 130.3-144.2 tok/s with 90.3-94.1 % real draft acceptance,
+#                    prefill 1,231-1,272 tok/s. RESUME 17,658: a 17.8k follow-up costs
+#                    1.4 s against 15.3 s. (results.md 9.15)
 #   qwen4-gsq-1m     one slot x 1048576 ctx, served by the llama.cpp wave-7 build
 #                    (a60d83242, CUDA 12) with LLAMA_QWEN4_PLE_CACHE=1
 #
@@ -43,10 +47,21 @@
 #   host /home/vicio/models-cache/qwen4-gsq-rco/    -> /models-cache/qwen4-gsq-rco/    (llama.cpp 1M)
 #
 # Engine builds under /opt/llama, all CUDA 12 on this host:
-#   strata-wave7/strata-q4-lite            0.1.78, HEAD 7db50583 (the 256k engine)
-#   strata-v0.2.29/control/bin/strata      the launcher/control plane (0.1.78)
-#   strata-v0.2.29-kvfix/                  CUDA 12 runtime + libs the wave-7 engine links
+#   strata-wave81/strata-q4-lite           0.1.78, HEAD 7db50583 + patches/strata-wave81.patch
+#                                          (the 256k engine; the one this file runs)
+#   strata-wave81/control/bin/strata       the patched launcher/control plane (0.1.78)
+#   strata-v0.2.29-kvfix/                  CUDA 12 runtime + libs the engines link
 #   llama-cpp-wave7-sm86-znver4/           llama.cpp build 13212, a60d83242 (the 1M server)
+#
+# Wave 7 rollback, kept intact on this host: `strata-wave7/strata-q4-lite`
+# (0c101a4c..., 2026-12-11 19:34) plus the unpatched `strata-v0.2.29/control/bin/strata`
+# still start the previous profile. To roll back, point `cmd` back at
+# `strata-v0.2.29/control/bin/strata ... compact-256k-dflash2.container.json`, set
+# `LD_LIBRARY_PATH=/opt/llama/strata-wave7:/opt/llama/strata-v0.2.29-kvfix`, drop the six
+# STRATA_BW_Q4_SAMPLED_* / DF2_CHAIN / SPEC_GPU variables (wave 7's binary ignores them but
+# they misdocument the build), and drop `--chunk 512` from the profile JSON
+# (`config/strata-compact-256k-dflash2.json` at wave-7 form). `config.yaml.wave7.bak`
+# (md5 e2887a4d673cf0ed9c813509b5e49e40) on the host is that whole file.
 #
 # Pointing LD_LIBRARY_PATH at the wrong sibling (e.g. `llama-cpp-qwen4-opt-sm86-znver4`,
 # which bundles CUDA 13) is a silent-no-op failure mode: the flags are accepted and the
@@ -80,45 +95,62 @@ hooks:
 models:
 
   # ------------------------------------------------------------------ 256k, 1 slot, Strata + DFlash2
-  # Strata v0.2.29 wraps its own engine (`strata-q4-lite` 0.1.78, wave-7 build) behind an
-  # OpenAI-compatible server on :8140. llama-swap proxies to it; it does not launch
-  # llama.cpp at all for this profile.
+  # The wave-8.1 control wraps its own engine (`strata-q4-lite` 0.1.78, wave-8.1 build)
+  # behind an OpenAI-compatible server on :8140. llama-swap proxies to it; it does not
+  # launch llama.cpp at all for this profile.
   #
   # The tuning lives in the Strata run config, mirrored in this repo as
   # config/strata-compact-256k-dflash2.json:
   #   --max-ctx 262144          the 256k serving window
   #   --kv q4_0                 1.74 GiB of KV at 262144 (0.10 GiB mapped up front, grows)
+  #   --chunk 512               wave-8.1: prefill in 512-token chunks, 1,231-1,272 tok/s
+  #                             against wave 7's 1,068 (+15-19 %). Measured on the 2k/4k
+  #                             probes; the peak seen anywhere in the A/B is 1,302.6.
   #   --vision ... --vision-reserve-mib 768
   #                             floor = 640 + 768 MiB kept free of experts; at 262144 a
   #                             picture forward ran out of card at 380 ("gdn_run(conv): out
   #                             of memory") and passed at 640 with only 187 MiB left, so 768
   #                             is the floor that survives a picture plus a long prompt
-  #                             (min NVML free 315 MiB across the vision call)
+  #                             (min NVML free 315-337 MiB across the vision call)
   #   --ram-reserve-mib 8192    keeps the 10.7 GiB PLE table on the drive
   #                             ("PLE table: stays on the drive"), which is what makes
   #                             --parallel 1 survivable on a 15.6 GiB / 0-swap host
   #   DFlash2, pack q4_0-selq4, --spec 6 --draft-conf 0.60
-  #                             the wave-7 drafter: ~65 % draft acceptance on prod traffic
+  #                             ~92 % of the accepted drafts on the sampled code probe come
+  #                             from the suffix index; the neural drafter keeps the rest
   #
-  # `--parallel 1` is the wave-7 change. Wave 6 could not use one slot: without
-  # --ram-reserve-mib the engine stopped declining and mapped the 10.7 GiB PLE table into
-  # host RAM, and the kernel killed it before it reported ready. With the reserve it stays
-  # on the drive (needs more than the 4.9 GiB of RAM budget left after the experts), the
-  # host stays alive, and one slot turns the mixers arena (242.5 MiB at 1 slot) plus the
-  # freed arena into expert weights: 95.7 % of the expert bytes on the card, 7884 of 8189.
+  # `--parallel 1` is the wave-7 change that wave 8.1 keeps. Wave 6 could not use one slot:
+  # without --ram-reserve-mib the engine stopped declining and mapped the 10.7 GiB PLE table
+  # into host RAM, and the kernel killed it before it reported ready. With the reserve it
+  # stays on the drive (needs more than the 4.9 GiB of RAM budget left after the experts),
+  # the host stays alive, and one slot turns the mixers arena (242.5 MiB at 1 slot) plus the
+  # freed arena into expert weights.
   #
   # FAST, not EXACT. `STRATA_NV_Q4_EXACT=1` is off on this build. On sm_86 the exact path
   # turns off both `win_tc_on` (the m16n8k32 Tensor Cores the DFlash2 verify runs on) and
-  # `lru_on` (the VRAM LRU that keeps the ~4 % host experts hot), and the plateau is
-  # 66.2 tok/s decode at 2k against 104.6 tok/s measured in FAST mode — the +58 % of
-  # results.md 9.12. Quality is unchanged by the battery (7/8, better than exact's 6/8) and
-  # by the vision gate.
+  # `lru_on` (the VRAM LRU that keeps the host experts hot), and the plateau is 66.2 tok/s
+  # decode at 2k against 104.6 tok/s measured in FAST mode — the +58 % of results.md 9.12.
+  # Quality is unchanged by the battery (7/8, better than exact's 6/8) and by the vision
+  # gate.
   # STRATA_INSTALL_DIR: the control resolves its data folder through the install root, and
   # /opt/llama is mounted read-only, so without this the DFlash2 planner cannot create
   # /opt/llama/strata-v0.2.29/install and the start dies in tuned_path(None).
-  # LD_LIBRARY_PATH: the wave7 build links libcudart.so.12, which the image does not ship;
-  # the two dirs carry the CUDA 12 runtime (and are what the engine's own --features /
+  # LD_LIBRARY_PATH: the wave-8.1 build links libcudart.so.12, which the image does not
+  # ship; the two dirs carry the CUDA 12 runtime (and are what the engine's own --features /
   # --info probes need, or the control would start it without the picture reader).
+  #
+  # The eight wave-8.1 tuning variables, all measured in the Stage A/B matrix (arm A3 won
+  # every probe that matters against the switch-off control A0, no probe regressed):
+  #   STRATA_BW_Q4_SAMPLED_SUFFIX=1 + _MIN_CTX=6  propose from the rolling suffix index
+  #     when it holds >= 4 tokens over >= 6 context tokens, and skip the neural draft;
+  #     this is the whole s3 win (118.8 -> 144.6 tok/s, +21.7 %);
+  #   STRATA_BW_Q4_SAMPLED_PQ=1 + _PQ_SEL=1       draw those drafts from the top-16
+  #     proposal distribution q and accept with the exact min(1, p/q) rule (selector
+  #     scores, stable-sorted descending). PQ is what keeps flowing text safe: without it
+  #     the suffix layer alone costs ~5 % on the 16k agent probe;
+  #   STRATA_BW_Q4_DF2_CHAIN=0                    one block, no 7-token chain;
+  #   STRATA_Q4_SPEC_GPU=0                        the host sampler (bit-exact reference);
+  #   STRATA_NV_Q4=1                              FAST mode (see above).
   qwen4-gsq-256k:
     # The name Strata reports upstream; clients ask for `qwen4-gsq-256k` (or one of the
     # aliases below, including the older `qwen4-gsq-128k`) and llama-swap rewrites it to this.
@@ -144,12 +176,18 @@ models:
       - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
       - STRATA_ENGINE_BACKEND=cuda
       - STRATA_INSTALL_DIR=/tmp/strata-install
-      - LD_LIBRARY_PATH=/opt/llama/strata-wave7:/opt/llama/strata-v0.2.29-kvfix
+      - LD_LIBRARY_PATH=/opt/llama/strata-wave81:/opt/llama/strata-v0.2.29-kvfix
       - STRATA_NV_Q4=1
+      - STRATA_BW_Q4_DF2_CHAIN=0
+      - STRATA_Q4_SPEC_GPU=0
+      - STRATA_BW_Q4_SAMPLED_SUFFIX=1
+      - STRATA_BW_Q4_SAMPLED_SUFFIX_MIN_CTX=6
+      - STRATA_BW_Q4_SAMPLED_PQ=1
+      - STRATA_BW_Q4_SAMPLED_PQ_SEL=1
     cmd: >-
-      /opt/llama/strata-v0.2.29/control/bin/strata
+      /opt/llama/strata-wave81/control/bin/strata
       serve
-      --profile /opt/llama/strata-v0.2.29/config/compact-256k-dflash2.container.json
+      --profile /opt/llama/strata-wave81/config/compact-256k-dflash2-w81.container.json
       --engine strata
       --host 127.0.0.1
       --port 8140
@@ -158,9 +196,9 @@ models:
 
   # ------------------------------------------------------------------ 1M, full context, llama.cpp
   # The profile above stops at 256k, so the long-context path stays on the llama.cpp fork.
-  # At 1M the q4_0 KV cache alone is ~9448 MiB, which is why this profile runs
-  # `-ub 16 --no-op-offload`: the ~268 MiB that buys goes into --moe-cache-mib 448
-  # instead of prefill throughput.
+  # Wave 8.1 did not touch this profile. At 1M the q4_0 KV cache alone is ~9448 MiB, which
+  # is why this profile runs `-ub 16 --no-op-offload`: the ~268 MiB that buys goes into
+  # --moe-cache-mib 448 instead of prefill throughput.
   #
   # Wave 7 moved the binary: llama-cpp-qwen4-opt-sm86-znver4 (build 74) ->
   # llama-cpp-wave7-sm86-znver4 (build 13212, a60d83242: "cache hot PLE rows in RAM and

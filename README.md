@@ -16,26 +16,58 @@ spends that budget differently, and the numbers above are what each choice was w
 
 ---
 
-## Deployed MVP (verified 2026-12-12, wave 7)
+## Deployed MVP (verified 2026-12-12, wave 8.1 arm A3)
 
 The three profiles above are the tuning record. What is actually deployed today is **two profiles**,
 because a single-slot **256k** serving profile with speculative decoding replaced both 256k and 512k.
 The resident profile is served as **`qwen4-gsq-256k`**; the older `qwen4-gsq-128k` name stays in the
 config as a compatibility alias for the same upstream.
 
+Wave 8.1 (arm A3) is what runs on the card today: the same engine lineage, now with **lossless
+sampled speculative decoding** (suffix-index proposals accepted by the exact `min(1, p/q)` rule, so
+`temp > 0` output still follows the target distribution), `--chunk 512` prefill, a native engine
+`hold=N:ID` + `RESUME` thinking budget, and acceptance telemetry measured against a real denominator.
+The two artifacts that make it reproducible are tracked in this repo:
+[`patches/strata-wave81.patch`](patches/strata-wave81.patch) (7 files, +703/−122, applies clean to
+`7db50583`) and [`tests/test_sampled_spec_pq.cpp`](tests/test_sampled_spec_pq.cpp) (**105 checks, 0
+failed**, builds with `g++ -O2 -std=c++20`, no GPU). Full numbers, the `A0`–`A3` matrix and the
+methodological caveats: [`benchmarks/results.md` §9.15](benchmarks/results.md#915).
+
 | | `qwen4-gsq-256k` | `qwen4-gsq-1m` |
 |---|---|---|
-| Engine | **Strata v0.2.29**, engine `strata-q4-lite` **0.1.78**, wave-7 build `7db50583`, DFlash2 on | llama.cpp fork `llama-cpp-wave7-sm86-znver4` (build 13212, `a60d83242`) |
+| Engine | engine `strata-q4-lite` **0.1.78**, **wave-8.1 build** (`7db50583` + [`patches/strata-wave81.patch`](patches/strata-wave81.patch)), DFlash2 on, `--chunk 512` | llama.cpp fork `llama-cpp-wave7-sm86-znver4` (build 13212, `a60d83242`) |
 | Context | **262144**, 1 slot (`--parallel 1`) | 1048576, 1 slot |
 | Resident | yes — `ttl: 0`, preloaded at startup, re-armed by `skynet-keepalive.timer` | no — `ttl: 300` |
-| Experts in VRAM | **95.7 %** of the expert bytes (7884 of 8189 MiB) | not placed by Strata |
-| Speculative decoding | **DFlash2**, `q4_0-selq4` pack, `--spec 6 --draft-conf 0.60`, **65 %** draft acceptance | none |
-| Decode | **104.6 tok/s** @ 2k, **87.6** @ 62k, **76.3** @ 117k, **57.4** @ 235k | ~6–13 tok/s |
-| Prefill | **938–1061 tok/s** across the ladder | ~31 tok/s warm |
+| Experts in VRAM | **85.9 %** of the expert bytes (8794 MiB on the card, 1446 MiB in pinned host memory; 219 of 255 ranks) — wave 7 reached **95.7 %** (7884 of 8189), so `--chunk 512` spends placement on prefill | not placed by Strata |
+| Speculative decoding | **DFlash2**, `q4_0-selq4` pack, `--spec 6 --draft-conf 0.60`, plus the **suffix index + exact-PQ sampled path** (90–94 % real acceptance at `temp 1.0`) | none |
+| Decode | **144.6 tok/s** sampled 4k code edit (`temp 1.0`, was 118.8), **104.6** greedy @ 2k, **76.3** @ 117k, **57.4** @ 235k | ~6–13 tok/s |
+| Prefill | **1,221–1,298 tok/s** on the 2k/4k rungs (was 1,068.9) | ~31 tok/s warm |
 | KV cache | **`q4_0`**, 1.74 GiB at 262144 tokens | `q4_0`, ~9448 MiB at 1M |
 | VRAM free under load | **295–319 MiB** (NVML minimum, including a real vision call) | ~65–99 MiB |
 | Vision | **real multimodal** — 400×200 PNG read back as `Red / Blue / 3060` | `mmproj`, `--no-mmproj-offload` (host side) |
 
+* **Wave 8.1 A3 raises the sampled path by 21.7 % and costs nothing measured.** `A0`–`A3` on the same
+  binary, `llama-swap` stopped, six probes: `A3` (suffix index at `ctx ≥ 6` + selector-scored top-16
+  PQ) takes the 4k code refactor at `temp 1.0` from **118.8 → 144.6 ± 8.9 tok/s**, and it is the best
+  arm on the two agent probes (**70.2** at `t0.6`, **66.4** at 16k `t1.0`) where suffix-only regresses
+  flow text. Probe-mean **88.8 → 93.5**, zero regressions: the one cell below control is `s2` at
+  −2.0 %, on a draft stream that is bit-identical (`930/833`) in all four arms because the switches
+  live in `decode_sampled` only. Live through the gateway the same probe lands **130.3–144.2 tok/s**.
+* **`--chunk 512` is not free, and the honest number is placement.** The live process reports
+  **8794 MiB** of expert bytes on the card against **1446 MiB** pinned in host memory (219 of 255
+  ranks) — **85.9 %**, where wave 7 sat at 95.7 % (7884 of 8189). The extra activation workspace a
+  512-token chunk needs comes out of the expert pool; the prefill gain above is what it buys. Card
+  headroom under load is the correspondingly tighter **217 MiB** at idle with a code context resident.
+* **A wrap-up no longer re-reads the prompt.** The thinking budget is an engine-level
+  `hold=N:ID` + `RESUME` now, not a server-side second pass: on the engine's own protocol a 16k
+  wrap-up costs **112.0 ms** against **14,035.8 ms** (32 prefill chunks → 1, 16,447 tokens reused,
+  **≈12.3 s saved**), and live through `llama-swap` a 17.8k follow-up goes **15.3 s → 1.4 s**
+  (`RESUME 17658`, **≈13.9 s saved**) with coherent continuation.
+* **The accept percentage is finally honest, and that matters more than it sounds.** Strata's stock
+  counter divided by `rounds × (N_max − 1)`, which inflated the denominator 3–4× and made `temp 1.0`
+  traffic read as **16–26 %** acceptance. Measured against what was actually offered, the same traffic
+  is **90.3–94.1 %** on the code probe and **67.2 → 73.5 %** on the 1.0-sampling agent probe. Any
+  acceptance number from a pre-8.1 build is not comparable.
 * **256k fits on the 3060 in a single slot, at 104.6 tok/s.** Wave 6 could not use one slot: with a
   single slot the engine stopped declining and mapped the 10.7 GiB PLE table into host RAM, and a
   15.6 GiB / 0-swap host was OOM-killed before it reported ready. `--ram-reserve-mib 8192` keeps the
@@ -45,8 +77,9 @@ config as a compatibility alias for the same upstream.
   `STRATA_NV_Q4_EXACT=1` is off. On sm_86 the exact path disables **both** `win_tc_on` — the
   m16n8k32 Tensor Cores the DFlash2 verify pass runs on — and `lru_on`, the VRAM LRU that keeps the
   ~4 % host experts hot. That is 66.2 tok/s at 2k in EXACT against **104.6** measured in FAST, and
-  it costs expert placement too (90.1 % vs **95.7 %** on the card). Quality does not suffer: the
-  objective battery scores **7/8 in FAST against 6/8 in EXACT**.
+  it costs expert placement too (90.1 % vs **95.7 %** on the card, both measured at wave 7's chunk
+  size — wave 8.1's `--chunk 512` then moves FAST itself to 85.9 %, see below). Quality does not
+  suffer: the objective battery scores **7/8 in FAST against 6/8 in EXACT**.
 * **`104.6 tok/s` is a `temp 0.0` number — read the sampling rows before quoting it.** Greedy decode
   on a 2k prompt measures **104.6–106.3 tok/s**, and that is the honest figure for a benchmark, not
   for a chat. Turn the sampler on and the same card gives **93.7 tok/s** at `temp 1.0` on the same 2k
@@ -54,7 +87,9 @@ config as a compatibility alias for the same upstream.
   model thinks first — 69.1 tok/s on a real 1,360-token agent turn at 26.1 % draft acceptance
   (measured in §9.13). Reasoning is not free, and a tight `max_tokens` can cost you a whole second
   prefill: see §9.13 for the forced-`</think>` double-pass finding and use
-  `max_completion_tokens: 32768`.
+  `max_completion_tokens: 32768`. Quote the rung and the temperature with the number: the `104.6` is
+  greedy decode at a **1.9k-token** prompt with the full **262,144** window allocated, and the same
+  profile at **234.8k** input decodes **57.4 tok/s** behind a **250 s** TTFT (§9.15).
 * **Against a 128 GiB unified-memory Strix Halo it is 16/18 vs 18/18.** Head-to-head with
   `bosgame/qwen38-halogen` on identical harnesses: this card wins single-stream prose by **1.6–2.0×**
   (106.3 vs 52.3 at 2k, 86.0 vs 51.8 at 16k) on **12.4 GB of VRAM against 47.3 GB of RAM**, while the
@@ -76,8 +111,8 @@ config as a compatibility alias for the same upstream.
   The bits freed by pruning do not buy back the capacity: 256 QAT experts win even at true 4-bit.
 * **Three environment fixes are load-bearing.** `STRATA_INSTALL_DIR=/tmp/strata-install` (the control
   plane resolves its data folder through the install root, and `/opt/llama` is read-only, so without
-  it the DFlash2 planner dies in `tuned_path(None)`); `LD_LIBRARY_PATH=/opt/llama/strata-wave7:
-  /opt/llama/strata-v0.2.29-kvfix` (the wave-7 engine links `libcudart.so.12`, which the image does
+  it the DFlash2 planner dies in `tuned_path(None)`); `LD_LIBRARY_PATH=/opt/llama/strata-wave81:
+  /opt/llama/strata-v0.2.29-kvfix` (the wave-8.1 engine links `libcudart.so.12`, which the image does
   not ship, and the engine's own `--features`/`--info` probes need it or it starts *without the
   picture reader*); and `HOME=/tmp`.
 * **MTP is off, deliberately.** `--mtp` loads the drafter but `drafts_offered` stayed **0** at
@@ -115,8 +150,10 @@ gate — it draws the 400×200 card in memory, so there is no binary blob to tru
 [`benchmarks/results.md` §9](benchmarks/results.md), with the 99 % tuning and the real 1M test in
 [§9.10](benchmarks/results.md), the wave-6 multi-session comparison in [§9.11](benchmarks/results.md),
 the wave-7 cutover, scorecard and REAP-128 PPL result in [§9.12](benchmarks/results.md), the
-temperature × reasoning-effort matrix in [§9.13](benchmarks/results.md) and the 128 GiB Strix Halo
-head-to-head in [§9.14](benchmarks/results.md).
+temperature × reasoning-effort matrix in [§9.13](benchmarks/results.md), the 128 GiB Strix Halo
+head-to-head in [§9.14](benchmarks/results.md), and the wave-8.1 A3 cutover — the `A0`–`A3` matrix,
+`--chunk 512`, `hold`/`RESUME` and the honest acceptance telemetry — in
+[§9.15](benchmarks/results.md#915).
 
 ---
 

@@ -1,5 +1,5 @@
 {
-  "exe": "component:strata-q4-lite/strata-q4-lite",
+  "exe": "/opt/llama/strata-wave81/strata-q4-lite",
   "args": [
     "--model",
     "/models-cache/qwen4-strata/Qwen4-35B-A3B-Compact.strata",
@@ -14,13 +14,15 @@
     "--vision-reserve-mib",
     "768",
     "--ram-reserve-mib",
-    "8192"
+    "8192",
+    "--chunk",
+    "512"
   ],
-  "cwd": "/opt/llama/strata-v0.2.29/control",
+  "cwd": "/opt/llama/strata-wave81/control",
   "tokenizer": "/models-cache/qwen4-strata/data/packs/qwen4-35b-a3b-compact/tokenizer",
   "model_name": "qwen4-35b-a3b-compact",
   "arch": "qwen4exp_q4_lite",
-  "log": "/tmp/strata-compact-256k.engine.log",
+  "log": "/tmp/strata-compact-256k-w81.engine.log",
   "lib_dirs": [
     "/opt/llama/strata-v0.2.29-kvfix"
   ],
