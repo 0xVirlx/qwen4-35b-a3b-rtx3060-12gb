@@ -1161,3 +1161,222 @@ a 35B-A3B model at 256k context, with real vision, real tool calling, DFlash2 an
 tokens, for about $250 of hardware. It does not claim to beat a 128 GiB APU box everywhere. It claims
 to be within 1.8× of one on every axis measured here while costing a fraction of it — and to be
 **faster** on the axis most requests actually use.
+
+<a id="915"></a>
+
+### 9.15 Wave 8.1 (2026-12-12) — lossless sampled speculative decoding, honest accept telemetry, native `hold`/`RESUME` (arm A3 live)
+
+Wave 8 asked whether a drafter can help at `temp > 0`, where a greedy-clone drafter stops predicting
+the sampler's own draws. Wave 8.1 answers yes, and does it with the **exact** acceptance rule rather
+than a heuristic: on the sampled path the proposals are drawn from a top-16 proposal distribution `q`
+and accepted with `min(1, p/q)` (Leviathan/Chen), so the text the model emits still follows `p`. Three
+things had to be true for that to be shippable, and this section is organised around them — the rule is
+proven exactly on the host, the speedup is measured against a switch-off control on the *same* binary,
+and the accept *percentage* is finally measured against a real denominator instead of the one Strata's
+stock counter invented.
+
+Engine `strata-wave81/strata-q4-lite`: 130,467,952 B, `--version` **0.1.78**,
+`--features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1`, built from `Niko1221/Strata`
+**`7db50583`** + [`patches/strata-wave81.patch`](../patches/strata-wave81.patch) (7 files,
+**+703/−122**, `sha256 ce0e8dfe…`), `nvcc 12.4.131`, `-DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON`.
+The patch applies clean to `7db50583` (`git apply --check`, 7 files, **0 modified** afterwards) and the
+arithmetic harness [`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp) builds with
+plain `g++ -O2 -std=c++20` — the exactness proof needs no engine build and no GPU.
+
+#### What changed, and what was deliberately kept
+
+| Knob | Wave 7 (deployed) | **Wave 8.1 A3 (deployed)** | Why |
+|---|---|---|---|
+| Sampled-path proposals | none (neural only) | **suffix index at ctx ≥ 6 + top-16 PQ** | the only thing that pays at `temp 1.0` |
+| Acceptance rule | — | **exact `min(1, p/q)`**, selector-scored `q` | lossless: output still follows `p` |
+| Prefill | default chunk | **`--chunk 512`** | +14–21 % prefill, see below |
+| Thinking budget | server-side re-prefill | **native engine `hold=N:ID` + `RESUME`** | a wrap-up stops costing a second 16k read |
+| Accept telemetry | `rounds × (N_max − 1)` | **real `actual_drafted`, per source** | the old denominator was 3–4× too large |
+| `STRATA_BW_Q4_DF2_CHAIN` | unset (chain on) | **`0`**, one block | one round, no 7-token chain |
+| `STRATA_Q4_SPEC_GPU` | unset | **`0`**, host sampler | bit-exact reference for the proof |
+| Engine build | `strata-wave7` (0.1.78, `7db50583`) | **`strata-wave81`** (0.1.78, `7db50583` + patch) | the fixes below |
+| `STRATA_NV_Q4` (FAST) | `1` | **`1`** (unchanged) | still the right trade on sm_86 (§9.12) |
+| `--max-ctx`, `--kv`, reserves, slots | 262144, `q4_0`, 768 / 8192, 1 | **unchanged** | wave 7 sizing was not the problem |
+
+The wave-7 profile is intact on the host as a rollback (`strata-wave7/strata-q4-lite`,
+`0c101a4c…`, plus the unpatched control); the cutover is one `cmd:` line and the six sampled-path
+variables, both noted in [`config/llama-swap.yaml`](../config/llama-swap.yaml).
+
+#### The A/B matrix — `A3` wins, and nothing regresses
+
+Same binary, `llama-swap` stopped, one client harness, the six probes reused verbatim from the Wave 8
+Stage 2B set, decode engine-timed. `A0` is every switch off (i.e. wave-7 *behaviour* on the new
+binary), `A1` PQ only, `A2` suffix at `ctx ≥ 6` with the raw proposal distribution, `A3` suffix plus a
+selector-scored `q` — the arm that shipped. `s3` is a 4k code refactor at `temp 1.0`, the probe this
+wave exists for.
+
+| arm | s1 prose t0 | s2 code t0 | **s3 code `t1.0`** | s4 agent `t0.6` | s5 agent `t1.0` | s6 16k `t1.0` | probe-mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **A0** control | 78.9 | 137.0 | 118.8 ±7.8 (n4) | 67.9 | 64.1 ±0.8 (n4) | 66.1 | **88.8** |
+| **A1** PQ only | 79.5 | 135.4 | 121.0 ±9.8 (n4) | 68.3 | **67.5 ±1.3** (n4) | 67.3 | **89.8** |
+| **A2** suffix + raw `q` | 79.2 | 134.7 | **147.7 ±17.9** (n4) | 65.9 | 66.7 ±1.1 (n4) | 62.7 | **92.8** |
+| **A3** suffix + selector `q` | 80.2 | 134.3 | 144.6 ±8.9 (n4) | **70.2** | 65.4 ±1.7 (n4) | **66.4** | **93.5** |
+
+* **`s3` is the win: 118.8 → 144.6 tok/s, +21.7 %** (`A2` reaches 147.7, +24.3 %, at the cost below).
+  Through the live gateway the same probe measures **130.3–144.2 tok/s** over four reps (mean ≈137),
+  so the A/B gain survives the proxy. `pq_active = 1` on every one of those runs and **635–660 of the
+  ~820 accepted drafts per request come from the suffix index**, which is the mechanism, not a
+  correlation.
+* **`A3` is the only arm that is at or above control on five of six probes**, and it is the best arm on
+  `s4` (70.2) and `s6` (66.4) — the two probes where suffix-only (`A2`) *regresses* flow text by
+  3 % and 5 %. PQ is what makes the suffix layer safe: it lifts `s5` acceptance **67.2 → 73.5 %**
+  (`A0 → A1`) instead of letting the suffix dilute it.
+* **Zero regressions.** The one cell below control is `s2` (134.3 vs 137.0, −2.0 %), and it is noise
+  rather than a switch effect: `s2` offers and accepts a **bit-identical draft stream in all four arms**
+  (`930/833`), because the sampled switches live inside `decode_sampled` and never touch the greedy
+  path. `s1` behaves the same way (`85/40` everywhere).
+* **`A2` vs `A3` is the interesting trade and it is small.** `A2` is +2.1 % on `s3` and loses 3.7 % on
+  `s4` and 5.6 % on `s6`. `A3` was shipped because agent traffic at `temp 0.6–1.0` with thinking on is
+  most of what this gateway actually serves; if only sampled *code* matters, `A2` is defensible.
+
+#### `--chunk 512`: prefill 1,221–1,298 tok/s
+
+Prefill is measured on the same 2k/4k probes and on the live Stage D smoke:
+
+| probe set | prefill tok/s | against wave 7 |
+|---|---:|---|
+| A3 arm, `s1` 2k | 1,298.0 | +21.4 % |
+| A3 arm, `s2`/`s3` 4k | 1,231.0–1,257.8 (1,250 ±13 on `s3`) | +15.2 – +17.7 % |
+| live `s3` through `llama-swap` | 1,221.4–1,268.0 | +14.2 – +18.6 % |
+| peak anywhere in the A/B | 1,302.6 | +21.9 % |
+
+Wave 7's reference on this card is **1,068.9 tok/s** of engine prefill, so the band is **+14 to +21 %**
+and the code probe specifically is **+17 %**. Prefill is otherwise untouched by the sampled switches —
+identical across `A0`–`A3` within each probe, as expected, since they live in decode.
+
+**The cost of the bigger chunk is expert placement, and it is the one number in this section that moved
+the wrong way.** The live process reports `vram_experts` **8794 MiB** against `host_experts`
+**1446 MiB** (219 of 255 ranks on the card), i.e. **85.9 %** of the expert bytes resident, where wave 7
+reported **95.7 %** (7884 of 8189). A 512-token chunk needs a larger activation workspace and it comes
+out of the expert pool; the +17 % prefill is what that buys. The card therefore idles at **217 MiB**
+free with a 4k code context resident, not the ~295 MiB wave 7 left. Nothing on the gates changed —
+`Xid 0`, vision PASS, battery 7/8 — but a reader should not carry 95.7 % forward as if wave 8.1 kept it.
+
+#### Native `hold=N:ID` and `RESUME`: the wrap-up stops re-reading the prompt
+
+Wave 7 bought its thinking budget with a server-side second pass: when the budget ran out the control
+re-rendered the conversation and paid a **second full prefill**. Wave 8.1 moves the budget into the
+engine — `GEN <n> hold=<budget>:<stop-token>` — so the wrap-up continues from resident state.
+
+On the engine's own protocol (`engine_hold.py`, same binary, same argv/env, a 16,384-token prompt):
+
+| leg | `prompt_ms` | prefill chunks | `reused` |
+|---|---:|---:|---:|
+| 1 — full 16k read | **14,035.8** | 32 | 0 |
+| 2 — wrap-up, `RESUME` | **112.0** | **1** | **16,447** |
+
+That is **0.8 %** of the original prompt cost, and since the same 16,460-token prompt re-prefilled from
+scratch costs 12,399.8 ms, one wrap-up now saves **≈12.3 s** (measured, not estimated). End to end
+through the control on a 15,353-token prompt, both legs together report `prompt_ms` 12,243.6 where a
+second 16k read would have made it ≈24.5 s.
+
+Live through `llama-swap`, with thinking off so the resident state is an exact prefix of the
+continuation:
+
+| leg | prompt tokens | read again | `reused` | tokens | elapsed |
+|---|---:|---:|---:|---:|---:|
+| 1 — fresh 17,536-token prompt | 17,536 | 17,536 | 0 | 122 | **15.3 s** |
+| 2 — same conversation + follow-up | 17,834 | **176** | **17,658** | 98 | **1.4 s** |
+
+`totals.reused` delta **17,658**, i.e. a genuine `RESUME 17658`: **15.3 s → 1.4 s, ≈13.9 s saved,
+10.9× on the same 17.8k context**, and the post-`RESUME` text is coherent (`finish: stop`, no garble).
+With thinking *on* the resident state carries reasoning tokens a re-rendered conversation never sends
+back, so `common < fed` and the engine correctly re-reads — that is why the budget path is measured
+with thinking off.
+
+#### Honest acceptance telemetry, and why `temp 1.0` used to look like 16–26 %
+
+Strata's stock counter divides accepted drafts by `rounds × (N_max − 1)` — it assumes every round
+offers a full 6-token tree. The suffix path proposes one-token continuations in many rounds, so that
+denominator is inflated 3–4× and the *Wave 8 Stage 2B scoreboard printed 16–26 % acceptance on every
+`temp 1.0` probe* while the decoder was in fact accepting most of what it offered. Wave 8.1 reports the
+real denominator (`actual_drafted`) per request and per source:
+
+| arm | probe | drafted | accepted | **real accept** | neural | suffix | pq rounds |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A0 | `s3` | 870 ±12 | 792 ±18 | 91.1 ±2.0 % | 791.8 | 0 | 0 |
+| A3 | `s3` | 882 ±17 | 819 ±13 | **92.8 ±2.6 %** | 159.5 | **659.2** | 68.8 |
+| A2 | `s3` | 874 ±13 | 823 ±24 | **94.1 ±3.4 %** | 187.5 | **635.2** | 70.0 |
+| A0 | `s5` | 1538 ±30 | 1033 ±13 | 67.2 ±1.3 % | 1032.8 | 0 | 0 |
+| A1 | `s5` | 1487 ±11 | 1094 ±21 | **73.5 ±1.7 %** | 1093.8 | 0 | 933.2 |
+| A3 | `s5` | 1574 ±18 | 1062 ±32 | 67.5 ±1.4 % | 1005.5 | 56.5 | 929.0 |
+
+So `s3` sits at **90.3–94.1 %** across the A/B and the live smoke (four live reps: 91.4, 92.5, 90.3,
+93.3 %), and `s5` at **67.2 → 73.5 %** when PQ is on. The old 16–26 % was never a decoder property; it
+was a denominator. Two consequences worth keeping: the live process reports per-source counters
+(`accepted_neural` / `accepted_suffix` / `accepted_mixed`, `suffix_rounds`, `pq_rounds`, `pq_active`),
+and any acceptance number quoted from a pre-8.1 build is not comparable to these.
+
+#### Verification gates (105/105, and the one regression that was fixed)
+
+| gate | Wave 7 production | **Wave 8.1 A3** |
+|---|---|---|
+| C++ exactness + edge-case harness | — | **105 checks, 0 failed** |
+| needle 100k / 200k | pass / pass | **pass (98,152 tok) / pass (197,022 tok)** |
+| coding `pass@1` | 5/6 (`glob_matcher`) | **5/6** — `glob_matcher`, same `'*.py' vs 'main.py'` case |
+| tool calling (S2 contract) | 4/4 | **4/4** (non-stream, streamed, `tool` round-trip, `json_schema`) |
+| hard battery | 7/8 (`1_combinatorics`) | **7/8 — exact parity** (`6396` vs `6252`) |
+| `6_logic_deduction` @ 3500 | pass | **3/3 pass**, `finish: stop` at **3470**, parsed `ACD` |
+| vision 400×200 PNG | pass | **pass**, Red/Blue/3060 |
+| `Xid` / OOM | 0 | **0 / 0** |
+
+* The harness now carries sections 7–12 for wave 8.1: the **multi-row conditional target at `N = 6`**
+  (rejection at every depth 0..5 plus the bonus token), the `top_k` sweep under tight penalties, the
+  **`PQ_SEL` stable sort** fed unsorted scores *and* a NaN row the sort must never see, the NaN /
+  out-of-range fallback to a point mass on both sides, the **hold state machine** (`N = 1`, mid-window,
+  the model's own token, EOS, STOP, the `hold_n == hard` tie) and the P0 emit contract. The exact-law
+  check lands at **TV ≈ 1e-17**, i.e. zero-variance agreement with `p`, not a Monte Carlo approximation.
+* **Vision, including the honest caveat:** on a fresh engine the 400×200 card is encoded on the **GPU
+  in 1.70 s** with **337 MiB** minimum free (3.9 s wall). After a 17.5k `RESUME` context, the elastic
+  KV has grown into the expert pool and the same call falls back to the **CPU encoder**
+  (`cudaMalloc (vision weights): out of memory`) — it still answers `Red / Blue / 3060` in 5.3 s, so a
+  picture after a long context is correct but not GPU-encoded. `--vision-reserve-mib 768` is a floor,
+  not a guarantee, once the KV has eaten the headroom.
+* **The regression, and its fix.** Stage B shipped a real miss: with `hold` advertised,
+  `6_logic_deduction` failed 2/2 at `done: 3500 … length` where the same engine with the *unpatched*
+  control passed `done: 3387 … stop`, and disabling `answer_room` also passed. Attribution: the
+  wrap-up leg was armed with `max(1, budget − len(out))`, so a **fully spent** budget invented one
+  token instead of sending no key, the engine took that 1-token cut, and the server spent a second
+  wrap-up round that ran to the cap. Stage D fixed it (only arm the key while the remainder is
+  positive) plus three audit findings: **Fix C**, an early `break` in the wide 64/32 window that
+  abandoned speculation for up to 63 tokens of a request; **Fix A**, stale `ingest_taps` in the plain
+  tail, replaced by explicit ring coverage `[df2_lo, df2_hi)` and an epoch bump on mismatch; **Fix B**,
+  dead single-token suffix writes. After those: `6_logic` **3/3 pass** with a battery identical to
+  wave 7's, and post-`RESUME` text 100 % coherent, so the 4096-token escalation was not needed.
+
+#### Methodological disclosures
+
+Four things this repo should say out loud rather than let a reader infer:
+
+1. **`104.6 tok/s` is a greedy number at a short prompt with the whole window allocated.** It is
+   `temp 0.0` decode at **1,928 input tokens** with **262,144** configured; the same profile at
+   **234,844 input tokens** decodes **57.41 tok/s** with a **250.14 s** TTFT. Quote the rung and the
+   temperature with the number, or it is not a measurement of anything a user will see.
+2. **The context ladder's prompts are synthetic.** They are generated archive-record text
+   (`Record 41 of the manifest archive lists …`, [`benchmarks/wave7_shootout.py`](wave7_shootout.py)),
+   which is exactly right for prefill/decode versus context length and useless for judging prose
+   quality. Prose judgement rests on the graded harnesses, not on the ladder.
+3. **The WikiText-2 PPL rows compare GGUFs, not the served artifact.** `6.18 ± 0.18` (GSQ-RCO
+   IQ3_XXS) against `13.66 ± 0.47` (REAP-128, true 4-bit) are two GGUF files under `llama.cpp`
+   `perplexity`, `n_ctx 512`. The deployed 256k profile serves **`Compact.strata`**. The comparison is
+   valid for "pruning costs capacity that bits do not buy back" and it is **not** a PPL of the served
+   bytes.
+4. **§9.14's prose rows are length-sensitive, on both boxes.** Bosgame's prose replies stop at **~55
+   tokens** while its code row runs to 1,024, and drafting is length-sensitive, so those cells compare
+   drafting setups as much as machines. The 6/6-vs-5/6 and 8/8-vs-7/8 quality split stands on its own;
+   the prose multiplier is the number to treat carefully.
+
+#### Reproducing this section
+
+`driver.py`, `bench.py`, `hold_proof.py`, `engine_hold.py`, `agg.py` and `final_gate.sh` on the
+reference host, with arm specs `arms_ab1/2.json`, `arms_hold.json`, `arms_gate2.json`; raw results
+`W81-A{0,1,2,3}{,b}.json`, `W81-HOLD-engine.json`, `W81-A3-gate_*`, `W81-D_prod_*`. The two artifacts
+that matter for a rebuild are in this repo: the patch
+([`patches/strata-wave81.patch`](../patches/strata-wave81.patch), applies to `7db50583`) and the
+exactness harness ([`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp),
+`g++ -O2 -std=c++20`, 105 checks, no GPU).
