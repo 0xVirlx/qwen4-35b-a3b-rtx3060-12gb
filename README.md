@@ -47,6 +47,20 @@ config as a compatibility alias for the same upstream.
   ~4 % host experts hot. That is 66.2 tok/s at 2k in EXACT against **104.6** measured in FAST, and
   it costs expert placement too (90.1 % vs **95.7 %** on the card). Quality does not suffer: the
   objective battery scores **7/8 in FAST against 6/8 in EXACT**.
+* **`104.6 tok/s` is a `temp 0.0` number — read the sampling rows before quoting it.** Greedy decode
+  on a 2k prompt measures **104.6–106.3 tok/s**, and that is the honest figure for a benchmark, not
+  for a chat. Turn the sampler on and the same card gives **93.7 tok/s** at `temp 1.0` on the same 2k
+  prompt, **76.2** on a 1k-token prose reply over 16k of context, and **57–69 tok/s** whenever the
+  model thinks first — 69.1 tok/s on a real 1,360-token agent turn at 26.1 % draft acceptance
+  (measured in §9.13). Reasoning is not free, and a tight `max_tokens` can cost you a whole second
+  prefill: see §9.13 for the forced-`</think>` double-pass finding and use
+  `max_completion_tokens: 32768`.
+* **Against a 128 GiB unified-memory Strix Halo it is 16/18 vs 18/18.** Head-to-head with
+  `bosgame/qwen38-halogen` on identical harnesses: this card wins single-stream prose by **1.6–2.0×**
+  (106.3 vs 52.3 at 2k, 86.0 vs 51.8 at 16k) on **12.4 GB of VRAM against 47.3 GB of RAM**, while the
+  128 GiB box keeps prefill (**1,960 vs 1,042 tok/s**), 1,024-token code edits (**122.2 vs 66.8**) and
+  a perfect quality score. Full table and verdict in
+  [`benchmarks/results.md` §9.14](benchmarks/results.md).
 * **`--vision-reserve-mib 768` is the 256k vision floor.** The wave-6 value of 380 MiB OOMs the card
   inside `gdn_run(conv)` at 262144; 640 passes with only 187 MiB left, so 768 is what survives a
   picture plus a long prompt.
@@ -99,8 +113,10 @@ Every number above is reproducible with the harnesses in this repo:
 eight graded tasks) and [`benchmarks/vision_gate.py`](benchmarks/vision_gate.py) (the real picture
 gate — it draws the 400×200 card in memory, so there is no binary blob to trust). Full tables:
 [`benchmarks/results.md` §9](benchmarks/results.md), with the 99 % tuning and the real 1M test in
-[§9.10](benchmarks/results.md), the wave-6 multi-session comparison in [§9.11](benchmarks/results.md)
-and the wave-7 cutover, scorecard and REAP-128 PPL result in [§9.12](benchmarks/results.md).
+[§9.10](benchmarks/results.md), the wave-6 multi-session comparison in [§9.11](benchmarks/results.md),
+the wave-7 cutover, scorecard and REAP-128 PPL result in [§9.12](benchmarks/results.md), the
+temperature × reasoning-effort matrix in [§9.13](benchmarks/results.md) and the 128 GiB Strix Halo
+head-to-head in [§9.14](benchmarks/results.md).
 
 ---
 
