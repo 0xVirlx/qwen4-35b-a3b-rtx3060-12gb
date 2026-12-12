@@ -1330,7 +1330,9 @@ and any acceptance number quoted from a pre-8.1 build is not comparable to these
   **`PQ_SEL` stable sort** fed unsorted scores *and* a NaN row the sort must never see, the NaN /
   out-of-range fallback to a point mass on both sides, the **hold state machine** (`N = 1`, mid-window,
   the model's own token, EOS, STOP, the `hold_n == hard` tie) and the P0 emit contract. The exact-law
-  check lands at **TV ≈ 1e-17**, i.e. zero-variance agreement with `p`, not a Monte Carlo approximation.
+  check lands at **TV = 9.8e-17 to 1.3e-16** across the six sampling configurations, i.e. zero-variance
+  agreement with `p`, not a Monte Carlo approximation. The harness builds and passes locally as shipped
+  (`g++ -O2 -std=c++20`, **105 checks, 0 failed**).
 * **Vision, including the honest caveat:** on a fresh engine the 400×200 card is encoded on the **GPU
   in 1.70 s** with **337 MiB** minimum free (3.9 s wall). After a 17.5k `RESUME` context, the elastic
   KV has grown into the expert pool and the same call falls back to the **CPU encoder**
