@@ -722,7 +722,7 @@ judgement of how a reply looked. The three harnesses ship with this repo:
 | 64k | +44.0 % | +36.5 % |
 | 128k | was a 400, now serves | +24.1 % |
 | 256k | new | +10.1 % |
-| `c2` (sum of per-stream) | 55.2 → **175.1 tok/s** | 150.5 → **175.1 tok/s** |
+| `c2` (per-stream sum, **not** an aggregate — see below) | 55.2 → **175.1 tok/s** | 150.5 → **175.1 tok/s** |
 
 The single number this wave is about is `EXACT → FAST = +58.1 %` at 2k. It is not a small
 configuration delta: `STRATA_NV_Q4_EXACT=1` on sm_86 turns off **both** optimisations that the
@@ -742,6 +742,16 @@ least (72.7 tok/s): a code-edit reply is long, high-entropy and full of tokens t
 predicts, so acceptance drops. And the prompt lengths are not identical between arms — the harness
 fills each rung to a token target and the tokenizer sees slightly different text at 2366 vs 1928
 tokens for `c1_short` — so the columns compare rungs, not two copies of one prompt.
+
+A third, added later because it was read the wrong way: **`85.72 + 89.41 = 175.1` is not a throughput
+of 175 tok/s.** Those are two per-stream *decode* rates from a 2-stream run on a **single resident
+slot**, and rates measured over two different decode windows cannot be added into an aggregate. The
+slot serves the streams in turn, so wall-clock throughput is bounded by roughly one stream's rate —
+about **87 tok/s** of decode, not twice that. The honest comparison against wave 6's multi-slot arms
+still holds and is still decisive: **`~87 tok/s` on one serialized stream against `12.4–14.8 tok/s`
+*aggregate* at `c=4`** is a 6–7× win, and it is why `--parallel 1` beats `--parallel 2/4` at every
+concurrency a 12 GB card can serve. What it is not is a claim that one slot does two streams at once
+— see [§9.16](#916) for what interleaving two long sessions actually costs in a real Pi trace.
 
 #### Objective quality scorecard (FAST, live production)
 
@@ -1178,8 +1188,10 @@ stock counter invented.
 Engine `strata-wave81/strata-q4-lite`: 130,467,952 B, `--version` **0.1.78**,
 `--features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1`, built from `Niko1221/Strata`
 **`7db50583`** + [`patches/strata-wave81.patch`](../patches/strata-wave81.patch) (7 files,
-**+703/−122**, `sha256 ce0e8dfe…`), `nvcc 12.4.131`, `-DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON`.
-The patch applies clean to `7db50583` (`git apply --check`, 7 files, **0 modified** afterwards) and the
+**+703/−122**, `sha256 ce0e8dfe…`; **8 files / +714/−124**, `sha256 7a4e6d87…` once
+[§9.16](#916) added the elastic-KV hunks), `nvcc 12.4.131`, `-DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON`.
+The patch applies clean to `7db50583` (`git apply --check`, 7 files then, 8 now, **0 modified**
+afterwards) and the
 arithmetic harness [`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp) builds with
 plain `g++ -O2 -std=c++20` — the exactness proof needs no engine build and no GPU.
 
@@ -1312,11 +1324,11 @@ was a denominator. Two consequences worth keeping: the live process reports per-
 (`accepted_neural` / `accepted_suffix` / `accepted_mixed`, `suffix_rounds`, `pq_rounds`, `pq_active`),
 and any acceptance number quoted from a pre-8.1 build is not comparable to these.
 
-#### Verification gates (105/105, and the one regression that was fixed)
+#### Verification gates (105/105 on the day, 113 now, and the one regression that was fixed)
 
 | gate | Wave 7 production | **Wave 8.1 A3** |
 |---|---|---|
-| C++ exactness + edge-case harness | — | **105 checks, 0 failed** |
+| C++ exactness + edge-case harness | — | **105 checks, 0 failed** (113 after [§9.16](#916)'s section 13) |
 | needle 100k / 200k | pass / pass | **pass (98,152 tok) / pass (197,022 tok)** |
 | coding `pass@1` | 5/6 (`glob_matcher`) | **5/6** — `glob_matcher`, same `'*.py' vs 'main.py'` case |
 | tool calling (S2 contract) | 4/4 | **4/4** (non-stream, streamed, `tool` round-trip, `json_schema`) |
@@ -1332,7 +1344,7 @@ and any acceptance number quoted from a pre-8.1 build is not comparable to these
   the model's own token, EOS, STOP, the `hold_n == hard` tie) and the P0 emit contract. The exact-law
   check lands at **TV = 9.8e-17 to 1.3e-16** across the six sampling configurations, i.e. zero-variance
   agreement with `p`, not a Monte Carlo approximation. The harness builds and passes locally as shipped
-  (`g++ -O2 -std=c++20`, **105 checks, 0 failed**).
+  (`g++ -O2 -std=c++20`, **105 checks, 0 failed**; 113 with [§9.16](#916)'s elastic-KV section 13).
 * **Vision, including the honest caveat:** on a fresh engine the 400×200 card is encoded on the **GPU
   in 1.70 s** with **337 MiB** minimum free (3.9 s wall). After a 17.5k `RESUME` context, the elastic
   KV has grown into the expert pool and the same call falls back to the **CPU encoder**
@@ -1381,4 +1393,201 @@ reference host, with arm specs `arms_ab1/2.json`, `arms_hold.json`, `arms_gate2.
 that matter for a rebuild are in this repo: the patch
 ([`patches/strata-wave81.patch`](../patches/strata-wave81.patch), applies to `7db50583`) and the
 exactness harness ([`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp),
-`g++ -O2 -std=c++20`, 105 checks, no GPU).
+`g++ -O2 -std=c++20`, 105 checks at the time, **113** after [§9.16](#916), no GPU).
+
+<a id="916"></a>
+
+### 9.16 Wave 8.2 (2026-12-12) — an upstream elastic-KV crash fix, and 100 % real Pi CLI benchmarks
+
+Wave 8.1 measured well on synthetic harnesses and then crashed in production. This section is two
+halves: the bug that did it — in upstream `engine/src/q4lite/q4_kv_elastic.cu`, two lines, and it
+takes 10 of 44 real requests down — and a benchmark suite that stops inventing prompts and drives a
+real agent CLI (`Pi`) against the live endpoint instead. The second half is the point of the first:
+the synthetic ladder never crossed a 2 MiB KV boundary because it never ran long enough with enough
+distinct request sizes, and a real agent does that constantly.
+
+#### The bug: 4-token pages mapped as if they were single cells
+
+Ten of 44 real Pi requests died with `dflash2: window logits D2H: an illegal memory access was
+encountered`. Not random ones — they landed on exact request sizes: **21,845**, **29,127**,
+**43,690** and **123,789** prompt tokens. Those are the `--kv q4_0` VMM chunk boundaries to the
+token, because the q4_0 KV pool maps in **2 MiB** granules and a cell is **288 B**
+(`nkv 2 × 144 B` per head per cell): `2 MiB ÷ 288 B = 7,281.8` cells, so the boundary between chunk
+`n` and `n+1` falls part-way through a 4-token QSA page, not between pages.
+
+QSA addresses KV as `[page][head][4][dim]`, and `q4_kv_elastic.cu` mapped the pool as
+
+```c
+// before
+const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
+```
+
+That covers `cells` cells. But endpoint `E` is not required to end on a page boundary: its **head 1**
+sits in the last slot of page `ceil(E/4)`, i.e. at byte `ceil4(E) * 288`. For any `E` that is not a
+multiple of 4 and lands near a chunk boundary, the pool mapped up to **336 B short** and the engine
+touched mapped-by-length-but-not-actually-reserved VA. Hence `illegal memory access`, not corruption.
+
+| | before | after |
+|---|---:|---:|
+| bytes mapped for endpoint `E` | `E × 288 + extra` | **`ceil4(E) × 288 + extra`** |
+| 2 MiB pages under-mapped (of 36 at `--max-ctx 262144`) | **24** | **0** |
+| endpoints unsafe (of 262,144) | **48** | **0** |
+
+The fix is `((n + 3ull) & ~3ull) * per_cell + extra`, and `cells_mapped()` had the mirror-image bug:
+it divided mapped bytes by `per_cell` and *claimed* the partial trailing page as usable cell space,
+so the scheduler could be told it had 1–3 more cells than it could address. It now subtracts `extra`
+first and rounds **down** to whole pages. Both hunks are in
+[`patches/strata-wave81.patch`](../patches/strata-wave81.patch) (now 8 files, applies clean to
+`7db50583`, `git apply --check` and 0 modified afterwards).
+
+#### Verified three ways, not one
+
+1. **Arithmetic invariant** — harness section 13 asserts `need_bytes(E) == ceil4(E) * per_cell` for
+   **every one of the 262,144 endpoints** (0 mismatches), that the old formula under-maps exactly
+   **24 boundary pages / 48 endpoints**, that **21,845 / 29,127 / 43,690 / 123,789** are all in that
+   fatal set, that the new formula under-maps **0**, and that `cells_mapped()` goes from claiming
+   unaddressable cells in **24 of 36** chunk counts to 0. The suite is now **113 checks, 0 failed**
+   (was 105).
+2. **The patch itself** — `git apply --check` on a clean `7db50583` tree, all 8 files.
+3. **Live decode across the exact boundaries** — the failures only appeared when decode, not
+   prefill, crossed the boundary, so the proof has to cross it during decode:
+
+| boundary | prompt n | highest cell | window crossed **in decode** | decode tok/s | accept % | engine restarted |
+|---|---:|---:|:---:|---:|---:|:---:|
+| A | 21,825 | 21,872 | yes | 68.0 | 81.2 | **no** |
+| B | 29,105 | 29,152 | yes | 77.9 | 83.3 | **no** |
+| C | 43,669 | 43,716 | yes | 59.0 | 71.9 | **no** |
+
+**3/3 crossed the window during decode, 0 crashes, 0 restarts, 0 `Xid`.** The same engine bay that
+crashed 10 times in 44 requests ran the whole suite below — 8 harness turns plus a 12-turn
+production session — with **0 crashes**, `engine_pid` unchanged across every one.
+
+#### `reasoning_loop_recovery: "stop"` — tried, measured, reverted to `false`
+
+The engine gained an option to stop a runaway reasoning loop by force. It does what it says on the
+graded task and does real damage on real work:
+
+| setting | effort | predicted tokens | finish | answer tokens | `REVIEW: DONE` | wall s |
+|---|---|---:|---|---:|---:|---:|
+| `stop` | low | 4,608 | `length` | 26 | **False** | 56.9 |
+| `stop` | medium | 5,632 | `length` | 35 | **False** | 86.2 |
+| `stop` | high | 2,560 | `length` | 35 | **False** | 38.5 |
+| **`false` (shipped)** | medium | 24,701 | tool_calls → `stop` | 265 | **True** | 470.0 |
+
+On `6_logic_deduction` it passes **2/2** (`'ACD'`, `finish: stop`, 2,642 reasoning tokens at
+88.9 / 88.2 tok/s), so it is not a false-positive-firing heuristic. But on a real code-review prompt
+it cuts the reply off mid-reasoning: `finish: length`, 26–35 answer tokens, no `REVIEW` marker. With
+it `false` the same request burns the documented ~24.6k-token loop **and then completes the review.**
+So it is reverted, and the live config carries `"reasoning_loop_recovery": false`.
+
+#### Real Pi multi-turn agentic session (Suite B) — one continuous session, 0 crashes
+
+Pi is a real terminal agent: it reads files, edits them, shells out, and keeps a conversation. This
+is one session, three turns, `medium` effort, against the live gateway.
+
+| turn | wall s | requests | prompt | reused | out | prefill s | **decode tok/s** | **output e2e tok/s** | accept % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 — read & propose | 77.5 | 2 | 16,379 | 3,513 | 4,413 | 13.6 | **69.3** | **57.0** | 69.0 |
+| 2 — implement (`edit` + `py_compile` + `--help`) | 309.1 | 17 | 162,911 | **367,667** | 13,454 | 138.3 | **81.9** | **43.5** | 71.7 |
+| 3 — write & run a unit test (`bash`) | 132.4 | 3 | **588** | **125,993** | 8,790 | **0.89** | **67.1** | **66.4** | 66.5 |
+
+**Read the e2e column carefully — it is `out / wall_s`, not `(prompt + out) / wall_s`.** The
+harness's own summary file prints an `e2e tok/s` of 269.2 / 583.0 / 71.1 for these turns, which
+counted prompt tokens as though the model had generated them; a 162,911-token prompt cannot be
+output. The true **output** end-to-end rate is `4,413 / 77.5 = 57.0`, `13,454 / 309.1 = 43.5` and
+`8,790 / 132.4 = 66.4 tok/s`. Engine decode (69.3 / 81.9 / 67.1) is the faster, cleaner number; the
+output-e2e figure is what a user waits for, tool latency included.
+
+Turn 3 is the one to keep: **588 new prompt tokens against 125,993 reused, 0.89 s of prefill**, and
+then 8,790 tokens at 67.1 tok/s. That is the resident-session win doing exactly what it is for — the
+agent re-read its own file and the engine resumed from state.
+
+Post-conditions were read off the filesystem, not from the model's words: `flag_in_source=True`,
+`py_compile_ok=True`, `help_ok=True`, `help_has_flag=True`, `unit_test_file=True`,
+`unit_test_exit=0`, `unit_test_ok=True`.
+
+#### Real Pi refactor (Suite C) — `vision_gate.py`, 261 → 287 lines
+
+One refactor turn on a real 261-line Python file, `medium`, 0 crashes:
+
+| metric | value |
+|---|---:|
+| wall | **89.6 s** over 4 requests |
+| **decode** | **82.6 tok/s** (`68.2 %` real accept, `1,558` PQ rounds + `366` suffix rounds) |
+| lines | 261 → **287** |
+| checks | `py_compile` ok, `--help` ok, **all 6 CLI flags kept** (`--base-url`, `--model`, `--api-key`, `--out`, `--png`, `--reply-out`), import has no side effects, **offline PNG build ok** (`PNG 979 True`) |
+
+That is the workload people actually mean by "can I use this instead of a cloud model for coding":
+read a file, restructure it into functions, keep the interface, prove it still compiles and still
+runs.
+
+#### Real 12-turn production session (Suite D) — 4.5K to 83K context, `medium`
+
+This is not a benchmark script. It is one real user session through Pi, 12 requests, all `stop`, all
+`reasoning_recoveries: 0`:
+
+| # | prompt | reused | out | decode tok/s | output e2e tok/s | prefill s | accept % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 33,448 | 13,558 | 2,618 | 69.1 | 47.8 | 16.9 | 62.9 |
+| 2 | 36,081 | 0 | 997 | 60.7 | 21.6 | 29.8 | 64.8 |
+| 3 | 4,560 | 0 | 531 | 68.2 | 46.2 | 3.7 | 67.9 |
+| 4 | 15,643 | 5,090 | 323 | 67.0 | 22.6 | 9.5 | 66.8 |
+| 5 | 37,107 | 0 | 248 | 70.5 | 7.2 | 30.8 | 63.1 |
+| 6 | 23,141 | 0 | 3,053 | 64.9 | 46.1 | 19.1 | 64.7 |
+| 7 | 52,927 | 0 | 2,560 | 66.5 | 30.7 | 44.7 | 63.3 |
+| 8 | 26,205 | 0 | 842 | 67.0 | 24.5 | 21.7 | 63.4 |
+| 9 | 55,500 | 0 | 223 | 78.8 | 4.5 | 46.5 | 66.8 |
+| 10 | 67,298 | 55,722 | 3,233 | 76.3 | 61.1 | 10.6 | 70.1 |
+| 11 | 70,553 | 0 | 205 | 78.7 | 3.3 | 60.1 | 67.9 |
+| 12 | **82,878** | 70,757 | **8,225** | **85.7** | **76.7** | 11.3 | 72.0 |
+
+**Decode across the session: `60.7–85.7 tok/s`, median `68.7`, mean `71.1`.** The peak is a real
+`82,878`-token prompt at **85.7 tok/s decode / 76.7 tok/s output e2e** — 70,757 reused, 11.3 s of
+prefill, 8,225 tokens out, 72.0 % accept. Decode does not decay with context here; if anything the
+long turns are the fastest ones, because more context means more suffix candidates to hit.
+
+**The honest cost, in the same table.** `reused = 0` on **8 of 12** turns. That is what
+`--parallel 1` means: one resident session, and this session alternated with a second long Pi
+conversation, so nearly every turn paid a full re-prefill of its own prompt — **30–60 s on the
+36k–71k turns, 19–22 s at 23k–26k, 3.7 s at 4.6k**. Median **output e2e falls to `27.6 tok/s`** for
+exactly that reason, and rows 5, 9 and 11 (7.2, 4.5, 3.3 tok/s) are short replies behind a 30–60 s
+prefill. Decode stayed at 60–86 tok/s the whole time; the wall clock went into re-reading.
+
+That is the trade this repo has been making since §9.12 and it is worth stating plainly: **one
+session is fast, two long sessions interleaved are not.** If your workload is one agent, you get
+68–86 tok/s. If it is two agents taking turns, you get 68–86 tok/s of decode buried behind a
+re-prefill every time you switch, and a queue in front of the endpoint is the correct fix.
+
+#### Suite A: the honest failure mode — open-ended prompts can still loop
+
+The same endpoint, same engine, given a *single* open-ended "review this file" prompt with no
+structure:
+
+| effort | wall s | timed out | requests | reasoning tokens | answer tokens | `REVIEW: DONE` |
+|---|---:|---:|---:|---:|---:|---:|
+| `off` | 600.0 | **yes** | 33 | 0 | 38,218 | **False** |
+| `low` | 600.0 | **yes** | 2 | 24,803 | 550 | **False** |
+| `medium` | 226.8 | no | 2 | 24,681 | 265 | **True** |
+| `high` | 305.7 | no | 2 | 24,594 | 406 | **True** |
+
+`low`, `medium` and `high` all burn **~24.6–24.8k reasoning tokens** on this prompt; `medium` and
+`high` get there and finish, `low` was killed at the cap. With thinking **off** the loop moves into
+the tool channel instead: 33 requests, 38,218 answer tokens, and 33 tool calls — one `read` and then
+32 `bash` calls that kept re-paging the same file five slices at a time (`grep -n … | sed -n
+'60,200p'`, then `'200,360p'`, and so on) before drifting into exploratory `python3 -c` snippets.
+`REVIEW: DONE` never appears.
+
+So the loop is real, effort-dependent in shape (a reasoning loop at `low/high`, a tool loop at
+`off`), and **not fixed by the `stop` option**, which just truncates the answer. Structured prompts —
+"add flag X to this file, run `--help`, keep the flags" — do not trigger it at all, which is
+precisely why Suites B, C and D are clean and Suite A is not. This is a 35B model on a 12 GB card,
+not a frontier model, and an adversarial or open-ended prompt is where you feel it.
+
+#### Reproducing this section
+
+Raw artifacts: `/tmp/pi-real-bench-v2/{pi_real_v2_results.json,pi_real_v2_summary.md,raw/*.jsonl}`
+(Suites A/B/C, the `stop` A/B, the boundary proof) and the live engine's own request log for Suite D
+(`/tmp/skynet_metrics.json`, 12 requests, ids above). The two artifacts in this repo are unchanged:
+the patch ([`patches/strata-wave81.patch`](../patches/strata-wave81.patch), 8 files, applies to
+`7db50583`) and the harness ([`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp),
+`g++ -O2 -std=c++20`, **113 checks, 0 failed**, no GPU).

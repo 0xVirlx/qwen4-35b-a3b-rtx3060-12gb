@@ -44,5 +44,6 @@
   "ui_thinking_written": "on",
   "backend": "cuda",
   "host": "127.0.0.1",
-  "open_browser": false
+  "open_browser": false,
+  "reasoning_loop_recovery": false
 }

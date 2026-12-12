@@ -23,6 +23,7 @@
 //  10  Wave 8.1: NaN / out-of-range / empty candidate rows fall back to the point mass on both sides
 //  11  Wave 8.1: the hold state machine (N = 1, mid-window, its own token, EOS, STOP, the hold_n == hard tie)
 //  12  Wave 8.1 P0: the emit contract -- a runner that owns the history is never counted (or written) twice
+//  13  elastic KV address invariant: chunks_for / cells_mapped cover whole 4-cell pages (every 2 MiB boundary)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1363,6 +1364,106 @@ int main() {
         check(h3.made == 4 && tok3.size() == 4 && std::string(h3.finish()) == "hold",
               "the plain path (emit_tok) counts once too", "made = " + std::to_string(h3.made) +
               " history = " + std::to_string(tok3.size()));
+    }
+    std::printf("\n");
+
+    // ---------------------------------------------------------------- 13. elastic KV address invariant (CPU)
+    std::printf("== 13. elastic KV address invariant: whole pages, not cells (q4_kv_elastic.cu) ==\n");
+    {
+        // q4_kv_elastic.cu, Impl::P::chunks_for, against the layout it has to cover.  attn_kv_pool_specs() gives the
+        // kKvQ4 pool per_cell = nkv * kv_q4_bytes_per_head(hd) = 2 x 144 = 288 B, and kernels/cuda/kv_q4.cu stores
+        //   row = (page * kv_heads + head) * page_size + (pos % page_size),  each row head_bytes apart
+        // so endpoint E's final KV head sits in the last slot of its 4-cell page even when E is not a multiple of 4:
+        // the pool must cover ceil4(E) * per_cell bytes, not E * per_cell.  The old formula mapped the shortfall and
+        // the engine touched unmapped VA -- `dflash2: window logits D2H: an illegal memory access was encountered`.
+        const uint64_t kGran = 2097152ull;              // vmm_granularity(), 2 MiB
+        const uint64_t kPerCell = 288ull;               // nkv 2 x 144 B per head per cell (--kv q4_0)
+        const uint64_t kHeadBytes = 144ull;
+        const int64_t kKvHeads = 2, kPageSize = 4;      // QSA: [page][head][4][dim]
+        const int64_t kMaxCtx = 262144;                 // --max-ctx of the live qwen4-gsq-256k profile
+        const uint64_t kTotal = (kPerCell * (uint64_t) kMaxCtx + kGran - 1) / kGran;   // 36 chunks; the clamp below
+
+        auto cdiv = [](uint64_t a, uint64_t b) { return (a + b - 1) / b; };
+        // chunks_for before the fix
+        auto chunks_old = [&](int64_t cells) {
+            const uint64_t b = (uint64_t) std::max<int64_t>(cells, 0) * kPerCell;
+            return std::min<uint64_t>(kTotal, cdiv(b, kGran));
+        };
+        // chunks_for after the fix: ((n + 3) & ~3) * per_cell
+        auto chunks_fixed = [&](int64_t cells) {
+            const uint64_t n = (uint64_t) std::max<int64_t>(cells, 0);
+            const uint64_t b = ((n + 3ull) & ~3ull) * kPerCell;
+            return std::min<uint64_t>(kTotal, cdiv(b, kGran));
+        };
+        // one past the last byte that the [page][head][4][dim] addressing of endpoint `cells` touches
+        auto need_bytes = [&](int64_t cells) {
+            const int64_t pages = (cells + kPageSize - 1) / kPageSize;
+            const int64_t row = ((pages - 1) * kKvHeads + (kKvHeads - 1)) * kPageSize + (kPageSize - 1);
+            return (uint64_t) (row + 1) * kHeadBytes;
+        };
+        // cells_mapped() before the fix, and after (whole pages only, `extra` taken off the byte count first)
+        auto cells_mapped_old = [&](uint64_t chunks) { return chunks * kGran / kPerCell; };
+        auto cells_mapped_fixed = [&](uint64_t chunks) { const uint64_t usable = chunks * kGran; return (usable / kPerCell) & ~3ull; };
+
+        // the identity the fix rests on, over every endpoint the engine can reach
+        int64_t law_bad = 0;
+        for (int64_t e = 1; e <= kMaxCtx; ++e)
+            if (need_bytes(e) != ((uint64_t) (e + 3) & ~3ull) * kPerCell) ++law_bad;
+        check(law_bad == 0 && need_bytes(kMaxCtx) == kPerCell * (uint64_t) kMaxCtx,
+              "layout need == ceil4(E) * per_cell on all 262,144 endpoints", "mismatches = " + std::to_string(law_bad));
+
+        // the crash: the endpoints the old formula under-maps.  One 2 MiB boundary can land inside a 4-cell page,
+        // so it takes 1-3 endpoints of that page with it -- 24 pages, 48 raw endpoints.
+        std::vector<int64_t> fatal;
+        std::vector<uint64_t> fatal_pages;
+        int64_t fixed_bad = 0;
+        for (int64_t e = 1; e <= kMaxCtx; ++e) {
+            const uint64_t need = need_bytes(e);
+            const uint64_t om = chunks_old(e) * kGran, fm = chunks_fixed(e) * kGran;
+            if (om < need) {
+                fatal.push_back(e);
+                if (fatal_pages.empty() || fatal_pages.back() != chunks_old(e)) fatal_pages.push_back(chunks_old(e));
+            }
+            if (fm < need) ++fixed_bad;
+        }
+        check(static_cast<int64_t>(fatal_pages.size()) == 24,
+              "old formula under-maps 24 distinct 2 MiB boundary pages", "pages = " + std::to_string(fatal_pages.size()));
+        check(fatal.size() == 48,
+              "old formula under-maps 48 of the 262,144 endpoints (1-3 per page)", "endpoints = " + std::to_string(fatal.size()));
+        const int64_t named[4] = {21845, 29127, 43690, 123789};
+        bool named_ok = true;
+        std::string named_detail;
+        for (const int64_t n : named) {
+            const bool in = std::find(fatal.begin(), fatal.end(), n) != fatal.end();
+            named_ok = named_ok && in;
+            named_detail += std::to_string(n) + (in ? "=yes " : "=NO ");
+        }
+        check(named_ok, "21845 / 29127 / 43690 / 123789 are all in the fatal set", named_detail);
+        check(fixed_bad == 0, "fixed formula under-maps 0 of the 262,144 endpoints", "endpoints = " + std::to_string(fixed_bad));
+
+        // the same two claims as addresses rather than chunk counts, at the boundaries the live probe crosses
+        bool edge_ok = true;
+        std::string edge_detail;
+        for (const int64_t e : {int64_t{21845}, int64_t{21846}, int64_t{29127}, int64_t{43690}, int64_t{123789}, int64_t{kMaxCtx}}) {
+            const uint64_t need = need_bytes(e);
+            const bool o = chunks_old(e) * kGran < need, f = chunks_fixed(e) * kGran < need;
+            const bool want = std::find(fatal.begin(), fatal.end(), e) != fatal.end();
+            if (o != want || f) edge_ok = false;
+            edge_detail += std::to_string(e) + ":old" + (o ? "=short" : "=ok") + "/fix" + (f ? "=SHORT" : "=ok") + " ";
+        }
+        check(edge_ok, "top-of-page endpoints are short before the fix and covered after", edge_detail);
+
+        // cells_mapped(): the old arithmetic reported cells the pool cannot address; whole pages do not
+        int64_t mapped_over_old = 0, mapped_over_fixed = 0;
+        for (uint64_t m = 1; m <= kTotal; ++m) {
+            const uint64_t bytes = m * kGran;
+            if (need_bytes((int64_t) cells_mapped_old(m)) > bytes) ++mapped_over_old;
+            if (need_bytes((int64_t) cells_mapped_fixed(m)) > bytes) ++mapped_over_fixed;
+        }
+        check(mapped_over_old == 24,
+              "cells_mapped() before: 24 of 36 chunk counts claim unaddressable cells", "bad = " + std::to_string(mapped_over_old));
+        check(mapped_over_fixed == 0,
+              "cells_mapped() after: conservative whole-page capacity holds for all 36", "bad = " + std::to_string(mapped_over_fixed));
     }
     std::printf("\n");
 
