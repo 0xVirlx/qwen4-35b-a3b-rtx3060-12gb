@@ -28,21 +28,25 @@ footnote. One agent: fast. Two agents taking turns: put a queue in front of the 
 | What | Number | Exact conditions |
 |---|---|---|
 | Real agent decode | **`60.7–85.7 tok/s`** | median `68.7`, mean `71.1` over a real 12-turn Pi session at 4.5K–83K context. **The number to trust** |
-| Sampled **whole-file rewrite** | **`144.6 ± 8.9 tok/s`** | 4k code prompt at `temp 1.0`, arm `A3` vs the `118.8` switch-off control (`+21.7 %`). The reply rewrites the whole file, so the suffix index copies long runs of the input — **a rewrite benchmark, not a general decode rate** |
+| Sampled **whole-file rewrite** | **`145.4 tok/s`** (peak `158.5`) | 4k code prompt at `temp 1.0`, arm `A3` vs the `118.8` switch-off control (`+21.7 %`). The reply rewrites the whole file, so the suffix index copies long runs of the input — **a rewrite benchmark, not a general decode rate** |
 | **Deterministic** decode | **`104.6 tok/s`** | `temp 0.0`, **1,928**-token prompt, full **262,144** window allocated. Same profile at **234,844** input tokens: `57.41 tok/s` behind a `250.14 s` TTFT |
-| Sampled agentic thinking | `65–70 tok/s` | arm `A3` probes: `70.2` at `t 0.6`, `65.4` at `t 1.0`, `66.4` at 16k `t 1.0` |
+| Sampled agentic thinking | `63–70 tok/s` | arm `A3` probes: `70.2` at `t 0.6`, `65.4` at `t 1.0`, `63.0` at 16k `t 1.0` (wave 8.3, `−5.1 %` on that cell) |
 | Prefill | **`1,221–1,298 tok/s`** | `--chunk 512`, 2k/4k probes, peak `1,302.6`; **+14–21 %** over wave 7's `1,068.9` |
 | Objective quality | **`16/18`** | `7/8` hard battery, `5/6` coding `pass@1`, `4/4` tool-calling contract. Needle **PASS at 100k and 200k**, real 400×200 PNG **vision PASS**, `6_logic` `3/3` |
-| Verification | **`113/113`, 0 Xid, 0 OOM** | C++ exactness harness `g++ -O2 -std=c++20` (no GPU), GPU counter `0` before and after |
-| Expert placement | **`85.9 %`** of expert bytes | `8,794 MiB` on card vs `1,446 MiB` pinned in host (`219 of 255` ranks). Wave 7 was `95.7 %` — see `--chunk 512` |
+| Verification | **`113/113` and `421/421`, 0 Xid, 0 OOM** | C++ exactness and vision-lease harnesses, `g++ -O2 -std=c++20` (no GPU), GPU counter `0` before and after |
+| Expert placement | **`96.0 %`** of expert bytes | `7,902 MiB` of `8,189` on the card, floor `793 MiB`, `411` of `9,240` experts left pinned. Wave 8.2 was `85.7 %`: the `--vision-reserve-mib 768` floor became an on-demand lease |
 | PLE table | **`10.7 GiB`, stays on the drive** | `engram-IQ4_NL` per-layer-embedding table, kept off-RAM by `--ram-reserve-mib 8192` |
-| VRAM free under load | **`295–337 MiB`** | NVML minimum across decode *and* a real vision call; `~217 MiB` idle with a 4k code context resident |
+| VRAM free under load | **`171–309 MiB`** | NVML minimum across decode *and* a real vision call, cold and after a `17.7k`-token prompt; the picture lease borrows `436` chunks and returns all `436` |
 
 Two profiles are served by one `llama-swap` on `:11434`. `qwen4-gsq-256k` is resident (`ttl: 0`,
 preloaded); `qwen4-gsq-1m` is the long-context fallback, still `llama.cpp` (`-ub 16 --no-op-offload
 --moe-cache-mib 448`, `ttl: 300`), because at 1M the `q4_0` KV cache alone is `9448 MiB` and there is
 nothing left to trade — `39.9 tok/s` standalone ([§8](benchmarks/results.md)), `6–13` through the
-gateway with a cold load ([§9.8](benchmarks/results.md)).
+gateway with a cold load ([§9.8](benchmarks/results.md)). An independent 1M engine was measured against
+it on this box (L0xRE-Runtime v0.1.8.1, [§9.17](benchmarks/results.md)) and did not ship: `16/18` vs
+`16/18` quality, `+32 %`/`+52 %` long prefill, needle PASS at 350K and 500K once `4.13 GiB` of stale
+tmpfs was deleted — and `1.31 tok/s` inside `llama-swap` under repeated traffic, on a 25.9 GB working
+set against 15.6 GiB of RAM.
 
 ## Sampling (`temp`) and thinking (`effort`) are different knobs
 
@@ -51,14 +55,14 @@ The headline speeds sit an octave apart because they measure three different thi
 * **`temp 0.0` — the model always takes its most likely token.** Nothing to speculate against, so you
   measure the plain engine rate: **`104.6 tok/s`**. Deterministic and repeatable.
 * **`temp 1.0` — the model draws from a distribution.** Here the sampled-path drafter earns its keep
-  (`PQ_SEL` + suffix index, exact `min(1, p/q)` acceptance): **`144.6 tok/s`** on a whole-file rewrite,
+  (`PQ_SEL` + suffix index, exact `min(1, p/q)` acceptance): **`145.4 tok/s`** on a whole-file rewrite,
   where the suffix index can copy long runs of the input back. It is a *rewrite* number and will not
   repeat on fresh prose.
 * **`effort` — how much thinking the model may do first.** Long reasoning runs are high-entropy and
-  drafter-hostile, so real agent traffic with thinking on lands at **`61–86 tok/s`**, not 144.6.
+  drafter-hostile, so real agent traffic with thinking on lands at **`61–86 tok/s`**, not 145.4.
   Effort changes wall time far more than it changes decode rate.
 
-`104.6` is greedy, `144.6` is a sampled rewrite with copy-friendly structure, `61–86` is a real agent
+`104.6` is greedy, `145.4` is a sampled rewrite with copy-friendly structure, `61–86` is a real agent
 thinking and editing. The last one is what you will see.
 
 ## What this replaces (and what it does not)
@@ -102,6 +106,32 @@ The patch ships here: [`patches/strata-wave81.patch`](patches/strata-wave81.patc
 +714/−124**, `sha256 7a4e6d87…`, applies to `7db50583`. The invariant is section 13 of
 [`tests/test_sampled_spec_pq.cpp`](tests/test_sampled_spec_pq.cpp) — plain `g++`, no GPU.
 
+## Wave 8.3 — on-demand vision, `96.0 %` of the experts in VRAM
+
+The `--vision-reserve-mib 768` floor was this profile's most expensive habit: `768 MiB` of expert bytes
+parked for a capability that is idle on almost every request. [§9.17](benchmarks/results.md) measured
+the idea on somebody else's engine (`L0XRE_VISION_ONDEMAND=1`, `638 MiB` reclaimed per call);
+[§9.18](benchmarks/results.md) is it implemented here.
+
+* **A lease, not a reserve.** `--vision-ondemand` (`STRATA_VISION_ONDEMAND=1`) takes `1,082 MiB` of
+  *addresses* from the elastic tier's `ChunkPool` at start-up — `0 MiB` of card — and a request that
+  carries a picture borrows chunks from the same pool the experts live in, then gives them back:
+  `borrowed=436 chunks (872 MiB), released=436`.
+* **Placement `85.7 % → 96.0 %`:** `7,134 → 7,902 MiB` of `8,189`, floor `1,561 → 793 MiB`, only `411`
+  of `9,240` experts left in pinned RAM. `99.9 %` of routed experts on the card over `674` rounds and
+  **`0` drive reads**.
+* **The post-`RESUME` CPU fallback is gone.** Fresh gate **PASS `4.837 s`** (`gpu_encode 0.09 s`, NVML
+  min `309 MiB`); after `17,707` prompt tok + `1,600` out, **PASS `3.165 s`** at `1.11 s (gpu)`, NVML
+  min `171 MiB`, `0 cudaMalloc OOM`, **`0 CPU fallback`** — that is the cell that used to answer on the
+  CPU encoder in `5.3 s`.
+* **Speed, honestly:** `s2` greedy code edit `134.3 → 137.6` (`+2.5 %`), `s3` sampled rewrite
+  `144.6 → 145.4` (peak `158.5`, accept `94.0 %`), `s1` flat at `80.3`, and `s6` 16k sampled
+  **`66.4 → 63.0` (`−5.1 %`)** — real, outside the `n3` spread, and disclosed rather than averaged away.
+
+The patch ships here: [`patches/strata-wave83.patch`](patches/strata-wave83.patch), **14 files,
++1773/−152**, `sha256 542af4ac…`, applies to `7db50583`; the lease harness is
+[`tests/test_vision_ondemand.cpp`](tests/test_vision_ondemand.cpp), **421 checks, 0 failed**.
+
 ## How we got here
 
 Each wave answers the previous wave's failure, and each is logged in full in
@@ -116,7 +146,9 @@ with DFlash2 and FAST: **`104.63` @ 2k**, `76.31` @ 117k, `57.41` @ 235k, real v
 native `hold`/`RESUME`: **`144.6` whole-file rewrite**, prefill `1,221–1,298`, `RESUME`
 `15.3 s → 1.4 s` ([§9.15](benchmarks/results.md)). **Wave 7 (8.2)** fixed the upstream elastic-KV crash
 and switched to real Pi benchmarks: **`68.7` median decode over a real 12-turn session**, `82.6` on a
-real refactor, **0 crashes** ([§9.16](benchmarks/results.md)).
+real refactor, **0 crashes** ([§9.16](benchmarks/results.md)). **Wave 8 (8.3)** traded the fixed vision
+floor for an on-demand VMM lease: **`96.0 %`** of the experts in VRAM, `0` CPU fallback after a `17.7k`
+prompt, and one honest `−5.1 %` on the 16k sampled cell ([§9.18](benchmarks/results.md)).
 
 ## Why these architectural decisions (and what failed)
 
@@ -193,17 +225,19 @@ and are accepted with `min(1, p/q)`, so the emitted text still follows `p`.
 
 ### Vision floor, and the honest comparison against 128 GiB of unified memory
 
-* **`--vision-reserve-mib 768` is a floor, not a guarantee.** At wave 6's `380` the picture forward dies
-  inside `gdn_run(conv)` at 262144; `640` passes with only `187 MiB` left, so `768` is what survives a
-  picture *plus* a long prompt — `315–337 MiB` free, GPU encode in `1.70 s`. After a 17.5k `RESUME` the
-  grown KV eats that headroom and the same call falls back to the **CPU encoder** (`cudaMalloc … out of
-  memory`), still answering `Red / Blue / 3060` in `5.3 s`.
+* **The reserve was a floor, not a guarantee — and it is gone.** At wave 6's `380` the picture forward
+  dies inside `gdn_run(conv)` at 262144; `640` passes with only `187 MiB` left, so wave 8.1 shipped
+  `768` — `315–337 MiB` free, GPU encode in `1.70 s` — and after a 17.5k `RESUME` even that fell back to
+  the **CPU encoder** (`cudaMalloc … out of memory`), still answering `Red / Blue / 3060` in `5.3 s`.
+  Wave 8.3 replaces the floor with `--vision-ondemand`: `1,082 MiB` of addresses, `0 MiB` of card, `872
+  MiB` borrowed per picture and all `436` chunks returned, so the same call after a `17.7k` prompt runs
+  on the GPU in `3.165 s` with `171 MiB` free ([§9.18](benchmarks/results.md)).
 * **Against a 128 GiB Strix Halo APU it is `16/18` vs `18/18`.** This card is `1.6–2.0×` faster on
   single-stream prose (`106.3` vs `52.3` at 2k) on `12.4 GB` of VRAM; the 128 GiB box keeps prefill
   (`1,960` vs `1,042 tok/s`) and 1,024-token code edits (`122.2` vs `66.8`) on a `96.4 %` acceptance
   drafter, and solves the two tasks this one misses ([§9.14](benchmarks/results.md)).
 
-## Quickstart: reproduce Wave 8.2
+## Quickstart: reproduce Wave 8.3
 
 **Step 1 — hardware floor.** GPU: **12 GB NVIDIA, `sm_86`+** (RTX 3060 12 GB, GA106) — holds KV + expert
 pool + vision reserve at 262,144, and `FAST` exists because `win_tc` (`m16n8k32`) is available there.
@@ -232,28 +266,33 @@ The 1M fallback additionally needs the `llama.cpp` lineage —
 
 ```bash
 git clone <Niko1221/Strata checkout> && cd Strata && git checkout 7db50583
-git apply /path/to/patches/strata-wave81.patch      # 8 files, +714/−124, applies clean
+git apply /path/to/patches/strata-wave83.patch      # 14 files, +1773/−152, applies clean
 cmake -B build -DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON && cmake --build build -j
 strata-q4-lite --version        # 0.1.78: vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1
 
 # the exactness proof and the elastic-KV invariant: no engine, no GPU
 g++ -O2 -std=c++20 tests/test_sampled_spec_pq.cpp -o /tmp/pq && /tmp/pq     # 113 checks, 0 failed
+
+# the vision lease arithmetic: build it inside the engine tree, still no card
+g++ -O2 -std=c++20 -Iengine/src/ling32 -Iengine/src/q4lite -Iengine/include \
+    /path/to/tests/test_vision_ondemand.cpp -o /tmp/vo && /tmp/vo           # 421 checks, 0 failed
 ```
 
 **Step 4 — launch with the shipped config.** Start `llama-swap` with
 [`config/llama-swap.yaml`](config/llama-swap.yaml) (it launches the Strata control, which reads
 [`config/strata-compact-256k-dflash2.json`](config/strata-compact-256k-dflash2.json)), then set the
-twelve env entries from that file. Two are not optional: **`STRATA_INSTALL_DIR=/tmp/strata-install`**
+thirteen env entries from that file. Two are not optional: **`STRATA_INSTALL_DIR=/tmp/strata-install`**
 (the control resolves its data folder through the install root; if that root is read-only the DFlash2
 planner dies in `tuned_path(None)`), and **`LD_LIBRARY_PATH=<strata build dir>:<cuda-12 runtime dir>`**
 (the engine links `libcudart.so.12`, which stock CUDA-13 images do not ship; without it the control
 starts the engine **without the picture reader** and vision disappears silently instead of failing).
 
-The seven tuning switches, all measured in the A/B matrix: `STRATA_NV_Q4=1`,
-`STRATA_BW_Q4_SAMPLED_SUFFIX=1`, `STRATA_BW_Q4_SAMPLED_SUFFIX_MIN_CTX=6`, `STRATA_BW_Q4_SAMPLED_PQ=1`,
-`STRATA_BW_Q4_SAMPLED_PQ_SEL=1`, `STRATA_BW_Q4_DF2_CHAIN=0`, `STRATA_Q4_SPEC_GPU=0`. The run config
-keeps `"reasoning_loop_recovery": false` — why `"stop"` was tried and reverted is in
-[§9.16](benchmarks/results.md). Then:
+The seven A/B tuning switches — `STRATA_NV_Q4=1`, `STRATA_BW_Q4_SAMPLED_SUFFIX=1`,
+`STRATA_BW_Q4_SAMPLED_SUFFIX_MIN_CTX=6`, `STRATA_BW_Q4_SAMPLED_PQ=1`, `STRATA_BW_Q4_SAMPLED_PQ_SEL=1`,
+`STRATA_BW_Q4_DF2_CHAIN=0`, `STRATA_Q4_SPEC_GPU=0` — plus wave 8.3's `STRATA_VISION_ONDEMAND=1`, which
+is what turns the `--vision-reserve-mib 0` in the run config into a real lease
+([§9.18](benchmarks/results.md)). The run config keeps `"reasoning_loop_recovery": false` — why
+`"stop"` was tried and reverted is in [§9.16](benchmarks/results.md). Then:
 
 ```bash
 curl -s http://127.0.0.1:11434/v1/models | jq -r '.data[].id'   # qwen4-gsq-256k  qwen4-gsq-1m
@@ -279,14 +318,16 @@ python3 benchmarks/wave7_shootout.py --self-check && python3 benchmarks/quality_
 
 | Path | What it is |
 |---|---|
-| [`benchmarks/results.md`](benchmarks/results.md) | the immutable experiment log, §1–§9.16: every table, rejected arm and OOM case |
+| [`benchmarks/results.md`](benchmarks/results.md) | the immutable experiment log, §1–§9.18: every table, rejected arm, shootout and OOM case |
 | [`benchmarks/wave7_shootout.py`](benchmarks/wave7_shootout.py) | speed ladder, needle recall, coding `pass@1`, tool-calling contract; `--self-check` |
 | [`benchmarks/quality_battery.py`](benchmarks/quality_battery.py) | the eight graded tasks, graded by execution not by reading prose; `--self-check` |
 | [`benchmarks/vision_gate.py`](benchmarks/vision_gate.py) | the real picture gate; generates its own PNG |
 | [`config/llama-swap.yaml`](config/llama-swap.yaml) | the live gateway config: both profiles, env, rollback notes |
 | [`config/strata-compact-256k-dflash2.json`](config/strata-compact-256k-dflash2.json) | the tuned Strata run config: `--max-ctx 262144`, `--kv q4_0`, reserves, DFlash2 pack, `reasoning_loop_recovery: false` |
-| [`patches/strata-wave81.patch`](patches/strata-wave81.patch) | the engine patch, `8 files, +714/−124`, `sha256 7a4e6d87…`, applies to `7db50583` — includes the upstream elastic KV fix |
+| [`patches/strata-wave83.patch`](patches/strata-wave83.patch) | the deployed engine patch, `14 files, +1773/−152`, `sha256 542af4ac…`, applies to `7db50583` — `--vision-ondemand`: a VMM lease from the elastic tier's `ChunkPool` instead of a fixed vision reserve |
+| [`patches/strata-wave81.patch`](patches/strata-wave81.patch) | the previous wave, `8 files, +714/−124`, `sha256 7a4e6d87…`, applies to `7db50583` — includes the upstream elastic KV fix, still what the `strata-wave81` rollback build ships |
 | [`tests/test_sampled_spec_pq.cpp`](tests/test_sampled_spec_pq.cpp) | the exactness + edge-case + elastic-KV harness, `113` checks, plain `g++`, no GPU |
+| [`tests/test_vision_ondemand.cpp`](tests/test_vision_ondemand.cpp) | the lease harness: byte arithmetic, borrow/release, a tier that cannot pay, a driver that cannot map, exception unwind, `421` checks, no GPU |
 | [`docs/legacy-llamacpp.md`](docs/legacy-llamacpp.md) | the older `llama.cpp` 256k/512k/1M recipes, fork-only flags, and the **VRAM sizing formula**; home of the `qwen4-gsq-1m` fallback |
 | [`LICENSE`](LICENSE) | MIT |
 
@@ -296,7 +337,7 @@ python3 benchmarks/wave7_shootout.py --self-check && python3 benchmarks/quality_
   medians of `n ≥ 4` samples per arm after one discarded warm-up. **Output end-to-end is
   `out / wall_s`** — prompt tokens are never counted as output. Prefill is the engine's own `pp`.
 * Quote the rung and the temperature with every figure. `104.6` is **greedy** at a **1.9k** prompt;
-  `57.41` is the same profile at **234.8k**; `144.6` is a sampled **whole-file rewrite**;
+  `57.41` is the same profile at **234.8k**; `145.4` is a sampled **whole-file rewrite**;
   `60.7–85.7` is a real agent session across 4.5K–83K of context. Per-stream rates from a 2-stream run
   **do not add** — one resident slot serves them in turn, so `~87 tok/s` is the wall-clock bound.
 * The context ladder's prompts are synthetic archive text — right for prefill/decode versus context

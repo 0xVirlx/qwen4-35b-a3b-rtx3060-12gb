@@ -1638,6 +1638,30 @@ def first_draft_rate(cases):
     return None
 
 
+GATE_PASS, GATE_FAIL, GATE_SKIP = "pass", "fail", "skip"
+
+
+def group_state(applicable, ok):
+    """Gate state for one group: a group that ran no cases is `skip`, never a pass."""
+    if not applicable:
+        return GATE_SKIP
+    return GATE_PASS if ok else GATE_FAIL
+
+
+def overall_state(states):
+    """PASS only when every group ran and passed.
+
+    FAIL wins over SKIP so a real failure is never hidden behind an empty group, and
+    SKIP wins over PASS so a run that measured nothing cannot report a green gate.
+    """
+    values = list(states.values())
+    if GATE_FAIL in values:
+        return GATE_FAIL
+    if GATE_SKIP in values:
+        return GATE_SKIP
+    return GATE_PASS
+
+
 def build_report(args, speed_cases, needle_cases, code, tools, sampler, metrics_meta):
     speed_ok = [c for c in speed_cases if c.get("ok")]
     report = {
@@ -1686,19 +1710,38 @@ def build_report(args, speed_cases, needle_cases, code, tools, sampler, metrics_
         },
         "gate": {},
     }
-    needles_ok = (all(c["ok"] for c in needle_cases if not c.get("skipped"))
-                  if needle_cases else True)
-    code_ok = code["score"] >= args.min_code_score if code["total"] else True
-    tools_ok = tools["ok"] if tools["total"] else True
+    needles_checked = [c for c in needle_cases if not c.get("skipped")]
+    states = {
+        "needle": group_state(bool(needles_checked),
+                              all(c["ok"] for c in needles_checked)),
+        "code": group_state(bool(code["total"]),
+                            code["score"] >= args.min_code_score),
+        "tools": group_state(bool(tools["total"]), bool(tools["ok"])),
+    }
     reasons = []
-    if not needles_ok:
+    if states["needle"] == GATE_FAIL:
         reasons.append("needle-in-a-haystack failed")
-    if not code_ok:
+    if states["code"] == GATE_FAIL:
         reasons.append("code pass@1 %s below %.2f" % (code["pass_at_1"], args.min_code_score))
-    if not tools_ok:
+    if states["tools"] == GATE_FAIL:
         reasons.append("serving contract %d/%d" % (tools["passed"], tools["total"]))
-    report["gate"] = {"needle_ok": needles_ok, "code_ok": code_ok, "tools_ok": tools_ok,
-                      "pass": needles_ok and code_ok and tools_ok, "reasons": reasons}
+    for name, empty_reason in (("needle", "no needle cases ran (%s)"
+                                % ("%d skipped" % len(needle_cases)
+                                   if needle_cases else "group empty")),
+                               ("code", "no coding cases ran (group empty)"),
+                               ("tools", "no tool-contract cases ran (group empty)")):
+        if states[name] == GATE_SKIP:
+            reasons.append(empty_reason + ", not counted as a pass")
+    verdict = overall_state(states)
+    report["gate"] = {
+        "verdict": verdict,
+        "states": states,
+        "needle_ok": states["needle"] == GATE_PASS,
+        "code_ok": states["code"] == GATE_PASS,
+        "tools_ok": states["tools"] == GATE_PASS,
+        "pass": verdict == GATE_PASS,
+        "reasons": reasons,
+    }
     return report
 
 
@@ -1784,12 +1827,12 @@ def markdown_report(report):
     lines.append("- draft acceptance: %s" % fmt(telemetry["draft_accept_rate"], 3))
     gate = report["gate"]
     lines.append("")
-    lines.append("## Gate: %s" % ("PASS" if gate["pass"] else "FAIL"))
+    lines.append("## Gate: %s" % gate["verdict"].upper())
     lines.append("")
     lines.append("- needle %s / code %s / tools %s"
-                 % ("ok" if gate["needle_ok"] else "fail",
-                    "ok" if gate["code_ok"] else "fail",
-                    "ok" if gate["tools_ok"] else "fail"))
+                 % (gate["states"]["needle"].upper(),
+                    gate["states"]["code"].upper(),
+                    gate["states"]["tools"].upper()))
     for reason in gate["reasons"]:
         lines.append("- reason: %s" % reason)
     return "\n".join(lines)
@@ -1828,6 +1871,24 @@ def self_check(args):
                               "correctly rejected" if not ok else "buggy code passed!"))
     if ok:
         failures += 1
+    print("self-check: gate arithmetic, an empty group is never a pass")
+    empty = group_state(False, True)
+    print("  %-24s %s  state=%s"
+          % ("empty_group", "PASS" if empty == GATE_SKIP else "FAIL", empty))
+    if empty != GATE_SKIP:
+        failures += 1
+    for states, want in (
+            ({"needle": GATE_PASS, "code": GATE_PASS, "tools": GATE_PASS}, GATE_PASS),
+            ({"needle": GATE_FAIL, "code": GATE_PASS, "tools": GATE_PASS}, GATE_FAIL),
+            ({"needle": GATE_PASS, "code": GATE_PASS, "tools": GATE_SKIP}, GATE_SKIP),
+            ({"needle": GATE_SKIP, "code": GATE_SKIP, "tools": GATE_SKIP}, GATE_SKIP),
+            ({"needle": GATE_SKIP, "code": GATE_FAIL, "tools": GATE_PASS}, GATE_FAIL)):
+        got = overall_state(states)
+        ok = got == want
+        print("  %-24s %s  want %s got %s" % ("verdict_" + "+".join(sorted(states.values())),
+                                              "PASS" if ok else "FAIL", want, got))
+        if not ok:
+            failures += 1
     print("self-check: %s" % ("OK" if not failures else "%d failure(s)" % failures))
     return 0 if not failures else 1
 
@@ -2036,7 +2097,7 @@ def main(argv=None):
         print(markdown_report(report))
     gate = report["gate"]
     print("")
-    print("GATE: %s" % ("PASS" if gate["pass"] else "FAIL"))
+    print("GATE: %s" % gate["verdict"].upper())
     if args.strict and not gate["pass"]:
         return 1
     return 0

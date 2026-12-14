@@ -1591,3 +1591,445 @@ Raw artifacts: `/tmp/pi-real-bench-v2/{pi_real_v2_results.json,pi_real_v2_summar
 the patch ([`patches/strata-wave81.patch`](../patches/strata-wave81.patch), 8 files, applies to
 `7db50583`) and the harness ([`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp),
 `g++ -O2 -std=c++20`, **113 checks, 0 failed**, no GPU).
+
+<a id="917"></a>
+
+### 9.17 Head-to-head against L0xRE-Runtime v0.1.8.1 (`qwen4-1m`) & architecture audit (2026-12-14)
+
+Everything above measures this project against itself. This section measures it against somebody
+else's engine on the same card, and then audits what that engine's memory design costs. **L0xRE-Runtime
+v0.1.8.1** (`l0xre-v0.1.8.1 linux-sm86`) is an independent serving stack: an Escha/BeeLLaMA-derived
+`llama-server` with host-resident KV (`L0XRE_QWEN4_KV_HOST=1`), a tiled/pooled `q4_0` QSA attention
+cache (`L0XRE_QWEN4_QSA_TILED=1`, `STAGE_CELLS=32768`), DFlash2 speculation at `n_max=3` and
+on-demand vision (`L0XRE_VISION_ONDEMAND=1`), serving **`Qwen4-35B-A3B-Low-v2.1`** — the same model
+family Strata serves — with a **1,048,576-token** window from profile `qwen4-1m` and `--low-vram off`.
+
+The test conditions are the ones this repo has used all along, so the numbers are comparable: the same
+Skynet box (**RTX 3060 12 GB**, **15.25 GiB RAM, 0 swap**), `open-webui` and `whisper-asr` retired,
+`llama-swap` paused so nothing else competes for a byte, `temperature 0.0`, seed 1234,
+[`wave7_shootout.py`](wave7_shootout.py) for the ladder and [`quality_battery.py`](quality_battery.py)
+/ [`vision_gate.py`](vision_gate.py) for the gates. Engine-reported timings, streamed, no proxy.
+
+#### Quality: exact parity, `16/18` vs `16/18`
+
+| suite | L0xRE `qwen4-1m` | Strata A3 (§9.15) | failing case |
+|---|---|---|---|
+| hard battery (Q1) | **7/8** | **7/8** | `1_combinatorics`, both wrong: `6524` / `6396` against `6252` |
+| coding `pass@1` (Q2) | **5/6** | **5/6** | `glob_matcher`, both on `'*.py' vs 'main.py'` |
+| tools (Q3 contract) | **4/4** | **4/4** | — |
+| **total** | **16/18** | **16/18** | identical cells |
+
+L0xRE passes `nonstream_tool_call`, `stream_tool_call` (reassembled from deltas),
+`tool_role_roundtrip` (`"The temperature in Paris is 17°C."` from a `tool` message) and
+`structured_json` (`status=degraded, services=3, incident_count=2`) on `json_schema` without falling
+back to `json_object`. Its one coding failure is the same one Strata has had since Wave 7 —
+`glob_matcher`, on the `'*.py' vs 'main.py'` case — with L0xRE's run failing **9 of 13** checks and the
+model's own `got False want True`: two unrelated engines, one shared weakness in the model, which is
+the correct reading of a parity result.
+
+| long-context and vision | L0xRE `qwen4-1m` | note |
+|---|---|---|
+| needle 100k | **PASS**, `98,152` tok, `112.19 s` | `YUR6QEDKXM` in the reply |
+| needle 200k | **PASS**, `197,022` tok, `257.93 s` | `FYU4YRNDZF` in the reply |
+| vision 400×200 PNG | **PASS**, `3.998 s` | `(1) Red (2) Blue (3) 3060`, digits asserted |
+| vision reclaim | **669,435,136 B** (638 MiB) released | `vision_ondemand: workspace_released=1 weights_released=1` |
+
+Both needle prompts are the *same token counts* §9.15 used on Strata, so the pass/fail column is a
+direct comparison even though only L0xRE published wall times here.
+
+#### Speed at `temp 0.0`: close at 128k, behind everywhere else
+
+Same harness, same rungs, same prompt sizes. The Strata column is the **Wave 7 FAST live** ladder from
+§9.12 — the last full 2k–256k ladder this repo has on this card. Wave 8.1's `A3` improves
+*sampled* decode (§9.15) and prefill by `+14–21 %` via `--chunk 512`, but no 2k–256k greedy ladder was
+re-run after it, so read the Strata column as a floor, not as A3's best.
+
+| Rung | Prompt | L0xRE decode | Strata decode | Δ | L0xRE prefill | Strata prefill | Δ | L0xRE TTFT | Strata TTFT |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2k | 1,928 tok | 77.80 | **104.63** | −25.6 % | 538.4 | **1,061.3** | −49.3 % | 3.58 s | **1.82 s** |
+| 4k code | 3,668 tok | 69.56 | **72.69** | −4.3 % | 385.3 | **1,034.7** | −62.8 % | 9.52 s | **3.54 s** |
+| 16k | 15,398 tok | 73.77 | **94.68** | −22.1 % | **1,068.3** | 1,060.8 | +0.7 % | **14.41 s** | 14.51 s |
+| 64k | 62,089 tok | 70.69 | **87.57** | −19.3 % | **1,372.7** | 1,036.1 | **+32.5 %** | **45.23 s** | 59.93 s |
+| 128k | 117,039 tok | 76.00 | 76.31 | −0.4 % | **1,033.1** | 1,003.5 | +3.0 % | **113.28 s** | 116.63 s |
+| 256k | 234,844 tok | 49.91 | **57.41** | −13.1 % | **1,431.7** | 938.9 | **+52.5 %** | **164.04 s** | 250.14 s |
+
+Two real wins for L0xRE, and both are prefill, not decode: **1,372.7 tok/s at 64k** and **1,431.7 tok/s
+at 256k** against Strata's `1,036–939`, i.e. `+32 %` and `+52 %`, worth **`−14.7 s`** of TTFT at 64k and
+**`−86 s`** at 256k. That is the Host-KV/tiled-QSA design doing what it is for: a long prompt streams
+through a paged host cache instead of a card-resident `q4_0` window. Decode is the mirror image — it
+loses `4–26 %` at every rung except 128k, where the two are inside noise (`76.00` vs `76.31`, `−0.4 %`),
+and it is `−25.6 %` at 2k. Its short-prompt prefill (`538` / `385 tok/s`) is the worst number in the
+table and the reason its TTFT at 2k is `3.58 s` where Strata needs `1.82 s`.
+
+The `c2` rung is **not** a like-for-like cell and the table deliberately does not pretend it is: the
+harness reports an **aggregate** for L0xRE (`26.61 tok/s` = 320 completion tokens over `12.03 s`) with
+per-stream prefill `760.4 tok/s` and `10.11 s` TTFT, while §9.12 publishes **per-stream decode**
+(`85.72 + 89.41 tok/s`) over different per-stream walls (`7.31 / 17.34 s`). Two streams on one slot
+mostly measure the queue, and L0xRE's `10.11 s` TTFT is where its second stream spent the wait.
+
+#### Speed at `temp 1.0` with thinking on: the `2.5×` that decides this
+
+Greedy parity at 128k is not what a gateway serves. The probe both engines were built for is a ~4k code
+refactor at production sampling with thinking enabled (`s3` in §9.15), and there the gap is not a
+percentage:
+
+| `s3` 4k rewrite, `temp 1.0`, thinking on | decode tok/s | draft acceptance |
+|---|---:|---:|
+| **Strata A3** (exact `min(1, p/q)`, suffix + top-16 PQ) | **144.6 ±8.9** (n4) | **90.3–94.1 %** |
+| L0xRE `qwen4-1m` (DFlash2, `n_max=3`) | 57.17 | **54.82 %** (1,865 / 3,402) |
+
+**`2.5×` for Strata, and the mechanism is the acceptance rate, not the decode kernel.** DFlash2 offers
+a 3-token tree to a *sampled* target; at `p_min 0.0` it accepts `54.82 %` of its drafts, so
+`mean len = 2.64` tokens per round. Strata's suffix index proposes one-token continuations that the
+exact `min(1, p/q)` rule accepts at `90.3–94.1 %`. Same card, same model, same output distribution by
+construction — the difference is that one of them is lossless at temperature.
+
+#### The dominant finding is memory, and it is not close
+
+A 0.5 s sampler (`/proc/meminfo` + the engine's `VmRSS`) around both runs:
+
+| metric | run 1 (18:15–18:50) | run 2 (18:53–19:03) |
+|---|---:|---:|
+| `VmRSS` peak | **19,150,148 kB = 18.3 GiB** @18:50:00 | 18,943,600 kB = 18.1 GiB @19:01:15 |
+| `AnonPages` peak | **14,148,288 kB = 13.5 GiB** @18:20:23 | 13,583,788 kB = 13.0 GiB |
+| `MemAvailable` **minimum** | **1,880 kB = 2 MiB** @18:40:05 | 177,672 kB = 174 MiB |
+| `Cached` peak | 2.0 GiB | 1.7 GiB |
+
+An 18+ GiB resident process on a **15.25 GiB** box with **no swap** is not a tuning problem; it is a
+kernel-visible one. `MemAvailable` reaching **2 MiB** means every page fault has to evict something,
+and what it evicts is the model's own mmap'd GGUF pages, which the next token re-reads from the SSD.
+That is the thrash, measured in the engine's own log, on the same task before and after the pressure:
+
+| task | clean | under pressure | cost |
+|---|---:|---:|---:|
+| 3,000-token generation | **57.17 tok/s** | 20.62 tok/s | **2.8×** |
+| 174-token generation | 77.80 tok/s | **19.53 tok/s** | **4.0×** |
+
+A `350k` probe never finished: it was abandoned with **83–85 MiB** free. And the run ended the way the
+arithmetic says it must:
+
+```
+[Mon Dec 14 18:50:26 2026] Out of memory: Killed process 931391 (llama-server)
+  total-vm:151673692kB, anon-rss:1752256kB, file-rss:8586520kB, shmem-rss:8832028kB,
+  UID:1001 pgtables:52896kB oom_score_adj:1000
+```
+
+`oom_score_adj=1000` is the operator's own kill-me-first marker, and the kernel took it. `0 Xid`:
+every `Xid 31` in this box's log is from **Sat Dec 12** and `strata-q4-lite`; the L0xRE run produced
+none, so this is host exhaustion, not a GPU fault.
+
+Two profiles ship as the answer to small cards and both are unusable here: `presets/low-8gb-hybrid.json`
+(`profiles/qwen4-8gb.json`) and `presets/mid-12gb-hybrid.json` (`profiles/qwen4-mid-12gb.json`) **both
+carry `--load-mode none`**, which reads the weights into anonymous memory instead of mapping them —
+the audit measured **24.3–29.1 GiB** of `AnonPages` for them. On 15.25 GiB with 0 swap that is an OOM
+before the first token. The preset that ran (`qwen4-1m`) keeps `mmap` and survives by thrashing;
+neither shape fits this box.
+
+#### Where the 4.46 GiB of `Shmem` actually comes from
+
+The audit saw **4.46 GiB** of `Shmem` on this box and asked the obvious question. It is real, it is
+recoverable, and none of it is the GPU driver:
+
+| bucket | size | what it is |
+|---|---:|---|
+| `/tmp/t.part` | **3.68 GiB** | stale partial copy of `Qwen4-35B-A3B-Compact.strata` (mtime Dec 9 18:05, **no open fd**, header byte-identical, truncated at 3.95 GB of an 11.49 GB model) |
+| other `/tmp` artifacts | ~0.46 GiB | `eng.str` 241 MiB, `strata-q4-lite.w81-stageC` 125 MiB, two `llama-swap` binaries 88 MiB, `pfx` 14 MiB |
+| `/dev/shm`, `ipcs -m`, deleted fds | **0** | every container's `/dev/shm` is the default 64 MiB and empty; no SysV segments; nothing deleted-but-open |
+| `/run` | 1.1 MiB | — |
+
+`/tmp` is **tmpfs** on this box (`size=7995756k`), which is the whole answer: file bytes in `/tmp` *are*
+`Shmem`, and with **0 swap** they cannot be reclaimed at all — a tmpfs page has no backing store to
+write back to, so `MemAvailable` cannot take it and the allocator can only evict other people's pages.
+`4.1–4.5 GiB` of `/tmp` is therefore `4.1–4.5 GiB` permanently subtracted from a 15.25 GiB box, and
+**3.68 GiB of that is one abandoned file**. Deleting `/tmp/t.part` is free: the complete model lives at
+`/models-cache/qwen4-strata/Qwen4-35B-A3B-Compact.strata` (11,489,329,152 B, the served file), and
+nothing has it open.
+
+The other `Shmem` in this box is live engine memory, not garbage, and it is worth knowing which is
+which. While `strata-q4-lite` runs, it holds **3.25 GiB** of anonymous *shared* memory
+(`MAP_SHARED|MAP_ANONYMOUS`, visible as `/dev/zero` mappings in `smaps`, `RssShmem 3,407,340 kB`) for
+its Host-KV pool; during the L0xRE runs the OOM'd `llama-server` was holding **8.42 GiB** the same way
+(`shmem-rss:8832028` above) for CUDA-pinned host buffers. That memory *is* the technique — KV and
+weights staged on the host — so it comes back only by stopping the engine, and it is exactly why the
+technique needs RAM headroom rather than a 12 GB card and a 15 GiB host.
+
+#### Re-test on a clean `/tmp`: the `4.13 GiB` was the whole story
+
+The audit above ended with a cheap recommendation — delete `/tmp/t.part` — so it was done, and then the
+entire campaign was re-run on the same box, same driver, same engine (`l0xre-v0.1.8.1 linux-sm86`,
+profile `qwen4-1m`, `--low-vram off`, `oom_score_adj=1000`). Every candidate was verified unused before
+deletion: `lsof` is not installed on Skynet, so each path was checked by scanning `/proc/*/fd`,
+`/proc/*/maps`, `cwd`, `root` and `exe` — no FD, no mapping, no unit, no config referenced any of them.
+
+| path | size | open FD | deleted |
+|---|---:|---|---|
+| `/tmp/t.part` | 3,949,516,528 B | none | yes |
+| `/tmp/eng.str` | 251,791,385 B | none | yes |
+| `/tmp/strata-q4-lite.w81-stageC` | 130,467,952 B | none | yes |
+| `/tmp/llama-swap.bin` | 45,928,331 B | none | yes |
+| `/tmp/llama-swap-bin` (identical `sha256`) | 45,928,331 B | none | yes |
+| `/tmp/pfx` (python venv) | 14.7 MB | none | yes |
+
+Measured with `llama-swap` still running, same session, `sync` + 3 s settle — this is the number that
+decides the section:
+
+| metric | before | after | delta |
+|---|---:|---:|---:|
+| `Shmem` | 7,668,384 kB (7.31 GiB) | 3,335,088 kB (3.18 GiB) | **−4,333,296 kB = −4.13 GiB** |
+| `MemAvailable` | 5,233,284 kB (4.99 GiB) | 9,560,564 kB (9.12 GiB) | **+4,327,280 kB = +4.13 GiB** |
+| `df -h /tmp` | 4.2 G used (55 %) | 9.5 M (1 %) | −4.19 G |
+| `AnonPages` | 2,184,364 kB | 2,184,680 kB | unchanged |
+
+`/health` 200 after **150 s**; GPU **11,316 MiB** after load, `MemAvailable` 5.03 GiB. Nothing else
+changed. Then the same three checks, in the same order:
+
+| check 1 — before any long request | prompt tok | prefill tok/s | decode tok/s | draft acc. | TTFT |
+|---|---:|---:|---:|---:|---:|
+| 2k greedy (cold, task 0) | 1,868 | 394.0 | 60.63 | 67.9 % | 6.61 s |
+| 2k greedy (task 57) | 1,868 | 110.3 (cached) | **107.32** | 67.9 % | 1.06 s |
+| 4k rewrite, `t 1.0`, thinking on (task 111) | 3,476 | 828.5 | 56.82 | 59.6 % | 21.0 s |
+
+| check 2 — beyond 256K | prompt tok | prefill tok/s | TTFT | decode tok/s | draft acc. | needle | min `MemAvailable` |
+|---|---:|---:|---:|---:|---:|---|---:|
+| **needle 350K** | 345,346 | 862.6 | 401.2 s | 61.33 | 64.6 % | **PASS** `M78FBB26TV` | **4.20 GiB** (4,402,364 kB) |
+| **needle 500K** | 495,281 | 794.0 | 624.7 s | 54.32 | 52.6 % | **PASS** `S665ZMKK8D` | **4.13 GiB** (4,331,044 kB) |
+
+Neither probe was aborted, and the abort line is 512 MiB — the floor sits **8×** above it. The 350K cell
+had never finished before: it was abandoned with 83–85 MiB free.
+
+| check 3 — after both long probes | decode tok/s | vs check 1 | draft acc. | answer |
+|---|---:|---:|---:|---|
+| 2k greedy | 105.94 | **0.99×** | 67.9 % | byte-identical |
+| 2k greedy (repeat) | **106.83** | **1.00×** | 67.9 % | byte-identical |
+| 4k rewrite, `t 1.0` | 88.57 | 1.56× (cold-inflated baseline) | 59.6 % | byte-identical |
+
+And the cell that used to collapse, in the exact shape this section measured it — a 3,000-token
+generation at `temp 1.0` with thinking on:
+
+| run | prefill tok/s | decode tok/s | draft acc. |
+|---|---:|---:|---:|
+| clean, after load | 438.9 (cold) | **81.49** | 80.8 % |
+| after a 350K needle, same session | 1,199.4 | **106.97** | 80.8 % |
+
+The 350K needle was repeated inside that session and passed again (`M78FBB26TV`, prefill 864.4, min
+`MemAvailable` 4.26 GiB), so the pressure was real: the engine's host pool stays resident after the
+request (`RssShmem` 8,832,028 kB, unchanged from the 18:50 OOM).
+
+| memory envelope over the whole retest | value |
+|---|---|
+| `VmRSS` peak | 19,265,400 kB (18.37 GiB) @19:41 — the same shape as the 18:50 OOM (19.1 GiB) |
+| engine `RssShmem` | 8,832,028 kB (fixed host-KV pre-allocation) |
+| `AnonPages` peak | 1,987,280 kB (1.90 GiB) |
+| `MemAvailable` minimum | **4,331,044 kB (4.13 GiB)** @19:40, during needle 500K |
+| OOM kills / `Xid` / `NVRM` | **0 / 0 / 0** (every `Xid 31` in `dmesg` is Dec 12, `strata-q4-lite`) |
+
+**So the diagnosis in this section was right and the verdict written from it was wrong by one
+subtraction.** The old failures — the `2.8–4×` thrash, the `2 MiB` floor, the OOM kill, the `350k`
+probe that never finished, `57.2 → 20.6 tok/s` after pressure — were all one abandonware file in
+tmpfs that had no backing store and therefore could not be evicted. With it gone the same engine on the
+same card passes needle at **350K and 500K**, holds `1.00×` of its 2k rate across both, and *gains*
+decode after pressure (`81.5 → 107.0`) instead of losing `2.8×` of it. Two caveats stay: the 4.13 GiB
+is **tmpfs hygiene, not capacity** (a fresh multi-GiB staging file in `/tmp` re-creates the old
+margin), and the box now sits at ~4.1 GiB free with the engine up, so nothing else resident is
+affordable beside it.
+
+#### Gate 2 in `llama-swap`: it starts, it passes vision, and it still cannot stay
+
+With the standalone engine green, the open question became deployment — can `qwen4-1m` serve behind
+the gateway, in the container, under repeated traffic? The container is not the obstacle: glibc
+**2.39** (`2.39-0ubuntu8.9`, comfortably above the `>= 2.39` the binary needs, and its real symbol
+floor is only `GLIBC_2.34` / `GLIBCXX_3.4.21` / `CXXABI_1.3.9`), `CAP_IPC_LOCK` present for the pinned
+host KV, `libcuda.so.620.70.10` injected and seeing the card, and the bundled `vendor/` libs resolving
+through `RUNPATH=$ORIGIN/../vendor`. Two mechanics had to be worked around, neither of them glibc:
+`python3` is **absent** in the image, so `launch.py` cannot run and the profile's 20 `L0XRE_*` variables
+plus its server argv were transcribed into the YAML; and the model path had to move from the broken
+`/models-cache/l0xre/...` symlink (it points at `/mnt/models`, which is mounted as `/models` there) to
+**`/models/l0xre/qwen4-low-v2.1`**, where all four shards are real files with verified GGUF magic.
+
+It came up, and the gates passed:
+
+| gate 2 step | result |
+|---|---|
+| cold swap from `qwen4-gsq-256k` | state `ready` at **178.1 s**, first answer at **188.1 s**, `MemAvailable` min **4.58 GiB** |
+| warm `/health` / warm status | **200** |
+| vision, warm | **PASS `2.735 s`**, `(1) Red (2) Blue (3) 3060`, NVML min **541 MiB** (the `55.817 s` one is the cold call made *during* the swap) |
+| 2k greedy rung, inside the container | TTFT **166.767 s**, total `266.425 s`, 354 tokens, decode **3.5 tok/s** |
+
+Then repeated requests inside the container, and the design shows its cost: shard 1 arrives over **NFS**
+and the working set is **25.9 GB** against **15.6 GiB** of RAM, so decode fell
+**`68.86 → 27.46 → 4.37 → 1.31 tok/s`** as requests accumulated — `llama-server` at ~19 GB RSS, 8.8 GB
+of it the mmap. Same non-executable arithmetic as before: the box is short ~10 GB of RAM, not of
+tuning.
+
+**Rolled back.** `qwen4-gsq-1m` is back on the Wave 7 `llama.cpp` profile
+(`/opt/llama/llama-cpp-wave7-sm86-znver4/llama-server`, `-c 1048576 -ub 16 --no-op-offload
+-n-cpu-moe 40 --moe-cache-mib 448`, `LLAMA_QWEN4_PLE_CACHE=1`) at **`39.9 tok/s`** and **`52 s`** to
+load, which is a working 1M endpoint rather than a fast failing one. The L0xRE tree stays installed on
+the host as an option, and the config records exactly what would bring it back: **32 GB of RAM**, or
+shard 1 moved from NFS to the local SSD.
+
+#### Verdict
+
+**The engine is sound; this host is too small for it, by one `Shmem` subtraction and one NFS shard.**
+Nothing in the L0xRE run is a wrong answer: `16/18` against `16/18` is a genuine quality tie, it wins
+long prefill by `+32 %` / `+52 %`, and on a clean `/tmp` it passes needle at 350K *and* 500K with a
+4.13 GiB floor, `0 OOM` and `0 Xid`. What fails is the deployment arithmetic: inside the gateway under
+repeated traffic its 25.9 GB working set (NFS shard 1 + mmap) collapses decode to `1.31 tok/s` on
+15.6 GiB, so it is **not deployed** and `qwen4-gsq-1m` stays `llama.cpp` at `39.9 tok/s`.
+
+**It becomes the better 1M profile at 32 GB RAM** — that is now the only blocker left, since the
+`4.13 GiB` of tmpfs garbage is gone and the small-card presets were never going to run here
+(`--load-mode none` measured `24.3–29.1 GiB` of `AnonPages`). With shard 1 on local SSD instead of NFS
+the same box may already be enough.
+
+**The one technique worth porting to Strata, and it is cheap — and it is now ported.**
+`L0XRE_VISION_ONDEMAND=1` releases the vision workspace and weights when a request carries no image —
+measured **669,435,136 B (638 MiB)** reclaimed per call (`workspace_released=1 weights_released=1`).
+Strata instead paid a fixed `--vision-reserve-mib 768` floor for a capability that is idle on almost
+every request; §9.15 already records the cost of these reserves (`217 MiB` free at a 4k context after
+`--chunk 512` took its share). §9.18 is that idea implemented on the Strata side as
+`--vision-ondemand`, and it buys more than the 638 MiB did: with the floor gone, the expert pool goes
+from **`85.7 %` to `96.0 %`** of the bytes in VRAM. The Host-KV prefill win is the interesting one, but
+carrying it means a host-resident KV design and its memory footprint with it, which is the trade this
+box just lost.
+
+#### Reproducing this section
+
+The three harnesses are in this repo and unchanged by this section:
+[`wave7_shootout.py`](wave7_shootout.py) (`--groups speed,quality,tools --max-ctx 262144
+--temperature 0.0 --seed 1234`), [`quality_battery.py`](quality_battery.py),
+[`vision_gate.py`](vision_gate.py). Engine-side evidence is the L0xRE server's own log
+(`/tmp/l0xre-shootout/l0xre_server.log`, `/tmp/l0xre-shootout/l0xre_server_run2.log`: the
+`draft acceptance = 0.54821 (1865 accepted / 3402 generated)` line, the `57.17 tok/s` and
+`20.62 tok/s` `eval time` lines, and `vision_ondemand: ... target_reclaimed=669435136`), the 0.5 s
+memory sampler over both runs, and `journalctl -k` for the OOM record. The JSON reports the first two
+runs wrote lived under `/tmp` — tmpfs, and not archived; the numbers above are theirs, read at run
+time. The re-test is archived with its probes (`l0xre_retest_probe.py`, `l0xre_long3k.py`), per-phase
+JSON, 0.5 s telemetry CSVs, both server logs, `dmesg.txt` and `docker-compat-probe.txt` under
+`scratch/l0xre-retest/`.
+
+One harness change came out of this and applies to the tables above: `wave7_shootout.py`'s gate used to
+treat an **empty** group as a pass (`all([]) == True`), so a run that measured nothing printed
+`GATE: PASS`. It now reports `pass` / `fail` / **`skip`** per group, and the overall verdict is `PASS`
+only when all three groups ran and passed, `FAIL` if any failed, `SKIP` when nothing failed but a group
+had no cases — the audit's own artifact was a live example, with `"cases": []` beside
+`"gate": {"pass": true}`. `--strict` exits non-zero on `SKIP`, because an incomplete gate is not a
+green one.
+
+<a id="918"></a>
+
+### 9.18 Wave 8.3 — VMM on-demand vision (`96.0 %` experts in VRAM, zero post-`RESUME` CPU fallback)
+
+§9.17 closed with the one technique worth taking from L0xRE: `L0XRE_VISION_ONDEMAND=1`, which releases
+the picture weights and workspace when a request carries no image. Strata paid for that capability
+whether or not it was used, in the most expensive currency on this card — a fixed
+`--vision-reserve-mib 768` of expert bytes. Wave 8.3 implements the same idea inside the engine, as
+`--vision-ondemand` / `STRATA_VISION_ONDEMAND=1`, and it buys more than the 638 MiB the audit measured:
+with the floor gone, the elastic expert tier takes **`96.0 %`** of the bytes onto the card.
+
+#### The patch, and the build
+
+| | value |
+|---|---|
+| patch | [`patches/strata-wave83.patch`](../patches/strata-wave83.patch) — **14 files, +1773/−152**, `sha256 542af4ac…` |
+| base | `Niko1221/Strata` **`7db50583`** (`git apply --check` clean; `0` modified afterwards) |
+| binary | `strata-wave83/strata-q4-lite`, `sha256 58bc8088…`, built **on Skynet** with `nvcc 12.4.131`, `102/102` steps, **0 errors** (`-DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON`) |
+| new in the engine | `engine/include/strata/core/vmm_lease.hpp` (+182, the lease itself), `ling32_vision_gpu.{cu,hpp}` (+215), `q4_vision.hpp` (+108), `q4_serve.hpp` (+195/−65), plus `terminal/serve/server.py` (+44/−3) and `server_parts/core.py` (+54) to expose the flag |
+| new harness | `engine/tests/q4lite/test_vision_ondemand.cpp` (+479), mirrored here as [`tests/test_vision_ondemand.cpp`](../tests/test_vision_ondemand.cpp) |
+
+The mechanism is a **lease, not a reserve**. `VmmLease` takes one address range from the elastic
+tier's `ChunkPool` at start-up — `1,082 MiB` of *addresses*, `0 MiB` of card — and a request that
+carries a picture borrows chunks from the same pool the experts live in, then gives them back:
+
+```
+[vision] ondemand: 1082 MiB of addresses reserved, 0 MiB on the card until a picture arrives
+        (852 MiB of weights, 225 MiB of activations for 1024 tokens)
+[vision] ondemand=1, reserve=0 MiB (VMM lease from ChunkPool)
+[vision] ondemand: borrowed=436 chunks (872 MiB), released=436 chunks, gpu_encode=0.09 s
+```
+
+#### Placement: `85.7 %` → `96.0 %`, floor `1,561` → `793 MiB`
+
+Same profile otherwise: `--max-ctx 262144 --kv q4_0 --chunk 512 --ram-reserve-mib 8192`, DFlash2
+`q4_0-selq4`, one slot.
+
+| | Wave 8.2 (deployed) | **Wave 8.3 (deployed)** |
+|---|---|---|
+| expert bytes on the card | `7,134 MiB` (**`85.7 %`**) | **`7,902 MiB` of `8,189` (`96.0 %`)** |
+| expert bytes left in pinned host RAM | not itemised in §9.15 | **`287 MiB`** — `411` of `9,240` experts |
+| floor kept free | `1,561 MiB` (vision `768` + drafter `793`) | **`793 MiB`** (drafter only) |
+| vision cost when idle | `768 MiB` of experts, always | **`0 MiB` physical**, `1,082 MiB` of VA |
+| tier chunks | — | `3,951 of 4,095` on the card, `0` given to the KV, `0` taken back |
+
+From the engine's own start log (`--vision-reserve-mib 0` replaces `768`):
+
+```
+strata-q4-lite: note: VRAM reserve 640 -> 793 MiB for the DFlash2 drafter (prefill chunk 512, pack 213 MiB)
+q4lite tier: 7902 of 8189 MiB of experts on the card (96.0 % of the experts), the rest in pinned RAM; floor 793 MiB, 10.5 s
+tier: 3951 of 4095 chunks of experts on the card (96.0 % of the experts), 0 chunks given to the KV, 0 taken back
+usage tracking: 674 rounds, 6648 swaps, 99.9 % of the routed experts were on the card (first round 95.0 %, now 100.0 %)
+drive reads of experts: 0 (every expert was in VRAM or pinned RAM)
+```
+
+`99.9 %` of routed experts on the card with **`0` drive reads** is the placement number that actually
+matters in decode; the `85.7 → 96.0` is the pool it had to work with.
+
+#### The vision gate: the CPU fallback is gone
+
+The §9.15 failure this section exists for was specific — after a 17.5k `RESUME` the grown KV ate the
+reserve and the picture forward died with `cudaMalloc … out of memory`, falling back to the CPU encoder
+and answering in `5.3 s`. Both sides of that are now measured on the GPU path:
+
+| gate (`vision_gate.py`, 400×200 PNG, `3060` asserted) | result |
+|---|---|
+| **fresh engine**, cold card | **PASS `4.837 s`** — `gpu_encode=0.09 s`, encode **`2.43 s (gpu)`**, `borrowed=436 chunks / 872 MiB`, `released=436`, NVML min **`309 MiB`** |
+| **after `17,707` prompt tok + `1,600` out** (`df2=3 pq_active=2`) | **PASS `3.165 s`** — encode `1.11 s (gpu)`, `borrowed=436 / released=436`, NVML min **`171 MiB`**, **`0 cudaMalloc OOM`, `0 CPU fallback`** |
+
+Both replies are `(1) Red. (2) Blue. (3) 3060.` The lease is exactly symmetric — `436` chunks borrowed,
+`436` released on both runs, and the second run releases them from a card that is `138 MiB` tighter than
+the first. The post-`RESUME` cell is the same shape that used to fall back, and it is now **`1.7×`
+faster than the cold one** because nothing is being encoded on the CPU.
+
+#### Speed: one cell better, one cell worse, honestly
+
+Engine-timed, same harness, same prompts as §9.15's `s1`/`s2`/`s3`/`s6`; `s3` and `s6` are `n4`/`n3`
+after one discarded warm-up. Min free VRAM across every probe: `171 MiB`.
+
+| probe | Wave 8.2 | **Wave 8.3** | Δ |
+|---|---:|---:|---:|
+| `s1` 2k prose, greedy | 80.2 | **80.3** | +0.1 % |
+| `s2` 4k code edit, greedy | 134.3 | **137.6** | **+2.5 %** |
+| `s3` 4k whole-file rewrite, `t 1.0` | 144.6 ±8.9 | **145.4** (peak **158.5**) | +0.6 % |
+| `s6` 16k agent, `t 1.0` | 66.4 | **63.0** | **−5.1 %** |
+| `s6g` 16k agent, greedy (new cell) | — | **69.5** mean / `70.5` median | — |
+
+Prefill is unchanged and still `--chunk 512`'s: `1,154–1,351 tok/s` across the probes. Acceptance rose
+with the placement: `s3` **`94.0 %`** mean over `n4` (`92.3–95.6 %`, against `90.3–94.1 %` in §9.15),
+`s2` `89.6 %`, `s6` `66.0 %`, `s6g` `35.3 %`.
+
+**The `s6` regression is real and worth stating plainly.** `63.0` against `66.4` is `−5.1 %`, and it is
+outside the `n3` spread for the cell (`62.4–64.6`), so it is not noise. The likely mechanism — a
+hypothesis, not a measurement — is that a 16k prompt still grows the KV out of the same elastic pool
+(`q4lite elastic: KV grows to … (0 chunks from free card memory, 10 taken from the experts)`), and the
+pool now holds ~`768 MiB` more expert bytes chosen for `s1`-shaped traffic. The trade is worth taking:
+`+2.5 %` on the greedy code edit, `+0.6 %` on the sampled rewrite that is this profile's headline, and
+a vision capability that costs nothing when unused, against `−5.1 %` on one 16k sampled cell.
+
+#### Verification
+
+| harness | result |
+|---|---|
+| [`tests/test_vision_ondemand.cpp`](../tests/test_vision_ondemand.cpp) — lease arithmetic, borrow/release, partial take, map failure, exception unwind, sequential requests | **`421/421` PASS**, `0` failures, no card needed |
+| [`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp) — exactness, edge cases, elastic KV | **`113/113`** on this box (`g++ -O2 -std=c++20`); **`112/113`** with **GCC 14.2** on Skynet |
+| the one GCC 14.2 failure | `temp 0.6 flat top_p 0.95` chi-squared, `p = 0.033298` against `p > 0.05` — a Monte Carlo seed, not the algebra: `-O2 -ffp-contract=off`, `-O1` and `-O2 -fno-fast-math` all reproduce **`p = 0.033298, 113 checks, 1 failed`** identically |
+| live decode | `0` `Xid`, `0` OOM, `0` engine restarts across the whole run |
+
+#### What shipped
+
+`config/strata-compact-256k-dflash2.json` now points at `strata-wave83/strata-q4-lite` with
+`--vision-reserve-mib 0 --vision-ondemand`, and [`config/llama-swap.yaml`](../config/llama-swap.yaml)
+carries `STRATA_VISION_ONDEMAND=1` on the 256k profile next to the wave-8.1 A3 tuning variables. The
+wave-8.1 build stays installed beside it as the rollback. The one deployment decision that did **not**
+go this way is the 1M profile: §9.17's Gate 2 re-test ran L0xRE v0.1.8.1 inside the gateway on a clean
+`/tmp`, watched it pass the vision gate and then fall to `1.31 tok/s` under repeated traffic on a
+25.9 GB working set, and rolled `qwen4-gsq-1m` back to `llama.cpp` (`39.9 tok/s`, `52 s` load).
