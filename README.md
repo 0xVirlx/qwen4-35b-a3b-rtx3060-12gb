@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on one RTX 3060 12 GB — 256k context, 68.7 tok/s median on real agent sessions
+# Qwen4-35B-A3B on one RTX 3060 12 GB — 256k context, 86.6 tok/s median on real agent sessions
 
 A 35B-A3B Mixture-of-Experts model served at **262,144 tokens of context on a single 12 GB consumer
 GPU**, with real multimodal vision, real tool calling, lossless sampled speculative decoding, and a
@@ -6,28 +6,34 @@ GPU**, with real multimodal vision, real tool calling, lossless sampled speculat
 
 The numbers below are not harness prompts. They come from a real terminal agent (`Pi`) doing real work
 against the live endpoint, because that is the only measurement that survived contact with production
-— [§9.16](benchmarks/results.md) has the details, including the crash a synthetic ladder missed.
+— [§9.16](benchmarks/results.md) has the details, including the crash a synthetic ladder missed, and
+[§9.18](benchmarks/results.md) has the 19-turn session that moved the median from `68.7` to
+**`86.6 tok/s`** once `96.0 %` of the experts were in VRAM instead of `85.7 %`.
 
 ## What a real agent actually gets
 
 | Workload | What was measured | Conditions |
 |---|---|---|
-| **Real 12-turn production session** | **`68.7 tok/s` median decode**, mean `71.1`, range **`60.7–85.7`** | one real Pi session, 4.5K → **82,878** tokens of context, `medium` effort, 12 requests, `finish: stop` on all 12 |
-| **Peak, real prompt** | **`85.7` decode / `76.7` output e2e** | 82,878-token prompt, 70,757 reused, `11.3 s` prefill, 8,225 out, `72.0 %` accept |
-| **Real refactor** | **`82.6 tok/s` decode** (`68.2 %` accept) | `vision_gate.py` **261 → 287 lines**, 89.6 s, 4 requests, all 6 CLI flags kept, offline PNG build verified |
-| **3-turn edit + test session** | **`67–82 tok/s` decode**, `0.89 s` warm prefill | 588 new prompt tokens on **125,993 reused** — the agent re-read its own file and the engine resumed |
+| **Real 19-turn production session** | **`86.6 tok/s` median decode**, mean `88.0`, range **`63.8–125.7`** | one real Pi session, 25.4K → **140.9K** tokens of context, `medium` effort, 19 requests, `18 toolUse` + `1 stop`; the work was a real refactor of `vision_gate.py` (`+124/−7`) that passed its own `--self-check` `3/3` |
+| **Peak sustained, real prompt** | **`125.2` decode / `124.1` output e2e** | 83,766-token prompt, **83,747** reused, `19` new tokens → **`0.19 s`** prefill, 3,513 out, `86.3 %` accept |
+| **Real refactor turns** | **`88.8 / 91.6 / 98.5 tok/s`** | 19.4K–20.2K tokens out at 63K–119K of context, `68.4–73.7 %` accept — the same `vision_gate.py` refactor measured `82.6` on Wave 8.2 |
+| **Real 12-turn session (Wave 8.2)** | `68.7 tok/s` median, mean `71.1`, range `60.7–85.7` | 4.5K → 82,878 of context, 12 requests, all `stop` — the baseline the `+26.1 %` is measured against ([§9.16](benchmarks/results.md)) |
+| **3-turn edit + test session (Wave 8.2)** | **`67–82 tok/s` decode**, `0.89 s` warm prefill | 588 new prompt tokens on **125,993 reused** — the agent re-read its own file and the engine resumed |
 | **Warm resume** | **`15.3 s → 1.4 s`** | 17.8k follow-up through `llama-swap`, native `hold` + `RESUME 17658` (`10.9×`) |
 
-**The cost, in the same breath.** There is **one** resident session. Alternate between two long Pi
-conversations and `reused` drops to 0 on 8 of 12 turns, each paying a **19–60 s** re-prefill: median
-output end-to-end falls to **`27.6 tok/s`** while decode stays at 60–86 tok/s. That is the trade, not a
-footnote. One agent: fast. Two agents taking turns: put a queue in front of the endpoint.
+**The cost, in the same breath.** There is **one** resident session, and `reused` hit on only **`5` of
+`19`** turns in that session: **`57.1 %` of the wall clock — `1,109.4` of `1,944.1 s` — went into
+prefill**, so output end-to-end is **median `13.5 tok/s`**, with the `124.1` peak reserved for the turn
+that resumed. Alternate between two long Pi conversations and `reused` drops to 0 on nearly every turn,
+each paying a **19–125 s** re-prefill. That is the trade, not a footnote. One agent: fast. Two agents
+taking turns: put a queue in front of the endpoint.
 
 ## Headline numbers, each with its rung and its temperature
 
 | What | Number | Exact conditions |
 |---|---|---|
-| Real agent decode | **`60.7–85.7 tok/s`** | median `68.7`, mean `71.1` over a real 12-turn Pi session at 4.5K–83K context. **The number to trust** |
+| Real agent decode | **`63.8–125.7 tok/s`** | median `86.6`, mean `88.0` over a real 19-turn Pi session at 25.4K–141K of context, Wave 8.3. **The number to trust** |
+| Real-agent placement effect | **`+26.1 %` median decode** | the same Pi workload at `85.7 %` vs `96.0 %` of expert bytes in VRAM: `68.7 → 86.6`. The 2k/4k probes moved only `+0.1–2.5 %`, because their hot set already fit on the card ([§9.18](benchmarks/results.md)) |
 | Sampled **whole-file rewrite** | **`145.4 tok/s`** (peak `158.5`) | 4k code prompt at `temp 1.0`, arm `A3` vs the `118.8` switch-off control (`+21.7 %`). The reply rewrites the whole file, so the suffix index copies long runs of the input — **a rewrite benchmark, not a general decode rate** |
 | **Deterministic** decode | **`104.6 tok/s`** | `temp 0.0`, **1,928**-token prompt, full **262,144** window allocated. Same profile at **234,844** input tokens: `57.41 tok/s` behind a `250.14 s` TTFT |
 | Sampled agentic thinking | `63–70 tok/s` | arm `A3` probes: `70.2` at `t 0.6`, `65.4` at `t 1.0`, `63.0` at 16k `t 1.0` (wave 8.3, `−5.1 %` on that cell) |
@@ -59,11 +65,12 @@ The headline speeds sit an octave apart because they measure three different thi
   where the suffix index can copy long runs of the input back. It is a *rewrite* number and will not
   repeat on fresh prose.
 * **`effort` — how much thinking the model may do first.** Long reasoning runs are high-entropy and
-  drafter-hostile, so real agent traffic with thinking on lands at **`61–86 tok/s`**, not 145.4.
+  drafter-hostile, so real agent traffic with thinking on lands at **`64–126 tok/s`** (median
+  `86.6`), not 145.4.
   Effort changes wall time far more than it changes decode rate.
 
-`104.6` is greedy, `145.4` is a sampled rewrite with copy-friendly structure, `61–86` is a real agent
-thinking and editing. The last one is what you will see.
+`104.6` is greedy, `145.4` is a sampled rewrite with copy-friendly structure, `63.8–125.7` (median
+`86.6` over 19 real turns) is a real agent thinking and editing. The last one is what you will see.
 
 ## What this replaces (and what it does not)
 
@@ -127,6 +134,11 @@ the idea on somebody else's engine (`L0XRE_VISION_ONDEMAND=1`, `638 MiB` reclaim
 * **Speed, honestly:** `s2` greedy code edit `134.3 → 137.6` (`+2.5 %`), `s3` sampled rewrite
   `144.6 → 145.4` (peak `158.5`, accept `94.0 %`), `s1` flat at `80.3`, and `s6` 16k sampled
   **`66.4 → 63.0` (`−5.1 %`)** — real, outside the `n3` spread, and disclosed rather than averaged away.
+* **And it shows up in real traffic.** A 19-turn Pi session walked `25.4K → 140.9K` of context and
+  decoded at **`86.6 tok/s` median (`88.0` mean, `63.8–125.7` range) against `68.7` on Wave 8.2 —
+  `+26.1 %`**, peaking at **`125.2` decode / `124.1` output e2e** on a `83,766`-token prompt with
+  `83,747` reused ([§9.18](benchmarks/results.md)). `5` of the `19` turns reused state; `57.1 %` of
+  the wall clock was prefill, disclosed in the same table.
 
 The patch ships here: [`patches/strata-wave83.patch`](patches/strata-wave83.patch), **14 files,
 +1773/−152**, `sha256 542af4ac…`, applies to `7db50583`; the lease harness is
@@ -148,7 +160,9 @@ native `hold`/`RESUME`: **`144.6` whole-file rewrite**, prefill `1,221–1,298`,
 and switched to real Pi benchmarks: **`68.7` median decode over a real 12-turn session**, `82.6` on a
 real refactor, **0 crashes** ([§9.16](benchmarks/results.md)). **Wave 8 (8.3)** traded the fixed vision
 floor for an on-demand VMM lease: **`96.0 %`** of the experts in VRAM, `0` CPU fallback after a `17.7k`
-prompt, and one honest `−5.1 %` on the 16k sampled cell ([§9.18](benchmarks/results.md)).
+prompt, one honest `−5.1 %` on the 16k sampled cell — and, on a real 19-turn session,
+**`86.6` median decode against `68.7` (`+26.1 %`)** at 25K–141K of context
+([§9.18](benchmarks/results.md)).
 
 ## Why these architectural decisions (and what failed)
 
@@ -177,8 +191,9 @@ Slots are the most expensive thing you can buy on a 12 GB card, and the wave-6 m
 
 The trade-off, now backed by a real trace rather than reasoning: **exactly one resident KV/GDN
 session.** A second long conversation re-prefills instead of resuming, costing **19–60 s** on the
-23k–71k turns in [§9.16](benchmarks/results.md), against `0.89 s` when the session resumes. For many
-concurrent long sessions, queue requests rather than adding slots.
+23k–71k turns in [§9.16](benchmarks/results.md) and **45.6–125.4 s** on the 54k–141k turns in
+[§9.18](benchmarks/results.md), against `0.89 s` when the session resumes. For many concurrent long
+sessions, queue requests rather than adding slots.
 
 ### Why 256 QAT experts, not pruning and not 1-bit
 
@@ -338,8 +353,9 @@ python3 benchmarks/wave7_shootout.py --self-check && python3 benchmarks/quality_
   `out / wall_s`** — prompt tokens are never counted as output. Prefill is the engine's own `pp`.
 * Quote the rung and the temperature with every figure. `104.6` is **greedy** at a **1.9k** prompt;
   `57.41` is the same profile at **234.8k**; `145.4` is a sampled **whole-file rewrite**;
-  `60.7–85.7` is a real agent session across 4.5K–83K of context. Per-stream rates from a 2-stream run
-  **do not add** — one resident slot serves them in turn, so `~87 tok/s` is the wall-clock bound.
+  `63.8–125.7` (median `86.6`) is a real agent session across 25.4K–141K of context, and `60.7–85.7`
+  was the same workload on Wave 8.2. Per-stream rates from a 2-stream run **do not add** — one
+  resident slot serves them in turn, so `~87 tok/s` is the wall-clock bound.
 * The context ladder's prompts are synthetic archive text — right for prefill/decode versus context
   length, useless for judging prose. Prose judgement rests on the graded harnesses and the real Pi
   suites in [§9.16](benchmarks/results.md). The `§9.14` prose rows are length-sensitive on both

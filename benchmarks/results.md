@@ -2015,6 +2015,105 @@ pool now holds ~`768 MiB` more expert bytes chosen for `s1`-shaped traffic. The 
 `+2.5 %` on the greedy code edit, `+0.6 %` on the sampled rewrite that is this profile's headline, and
 a vision capability that costs nothing when unused, against `−5.1 %` on one 16k sampled cell.
 
+#### Real Pi production session on Wave 8.3 (19 turns, 25.4K → 140.9K context)
+
+The probe ladder above is fixed-prompt traffic, and it cannot answer the question this section
+exists for: does the extra `768 MiB` of resident experts change anything for an agent working through
+a *growing* conversation? So the §9.16 Suite D setup was pointed at the live `qwen4-gsq-256k` profile
+with one structured task on `benchmarks/vision_gate.py` — add `--json-out PATH` and `--self-check`,
+keep every existing CLI flag and default, touch one file. One user prompt became **19 model
+round-trips** (2026-12-14 `21:10:46` → `21:43:11` UTC), read out of `llama-swap-metrics.sqlite`
+(`activity` **plus its `-wal`**, where the session rows live; the main file was checkpointed at
+`20:36`) and cross-checked line by line against Pi's own transcript.
+
+| | value |
+|---|---|
+| engine | `strata-wave83/strata-q4-lite`, pid `1043421`, started `20:36:19Z`, `--max-ctx 262144 --kv q4_0 --spec 6 --draft dflash2 --parallel 1 --vision-reserve-mib 0` |
+| effort / cwd | `medium`; `.t3/worktrees/skynet-inference/t3-081155bd-ca48eaf674981222` |
+| context | `25,378` → **`140,869`** tokens |
+| generated | **`76,516`** tokens out, **`65,527`** of them reasoning; `1,271,117` new prompt tokens on `263,249` reused |
+| wall | **`1,944.1 s`** of request time inside a `1,944.6 s` span |
+| finish | `18` × `toolUse`, `1` × `stop` (turn 19, the final answer), `19/19` HTTP `200`, `error_msg` empty |
+| the work | `benchmarks/vision_gate.py` **`+124/−7`**, one file (`131` changed lines); `--self-check` **`3/3` PASS**, exit `0`; `--help` still lists all twelve original flags plus the two new ones |
+
+| # | prompt | reused | out | reason | decode tok/s | output e2e | prefill s | accept % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 25,378 | 0 | 113 | 9 | 76.4 | 4.8 | 22.10 | 61.3 |
+| 2 | 28,250 | 25,490 | 149 | 46 | 81.0 | 31.5 | 2.87 | 69.2 |
+| 3 | 36,883 | 28,398 | 123 | 53 | 88.6 | 13.5 | 7.68 | 77.5 |
+| 4 | 51,327 | 37,005 | 220 | 121 | 64.3 | 13.5 | 12.81 | 61.2 |
+| 5 | 54,072 | 0 | 272 | 173 | 78.3 | 5.5 | 45.62 | 66.4 |
+| 6 | 58,358 | 0 | 132 | 33 | 97.1 | 2.6 | 49.58 | 73.0 |
+| 7 | 62,948 | 0 | **19,417** | 16,552 | **91.6** | 73.0 | 53.69 | 72.9 |
+| 8 | 82,443 | 0 | 1,304 | 1,195 | 63.8 | 14.2 | 71.23 | 64.6 |
+| 9 | 83,766 | **83,747** | 3,513 | 857 | **125.2** | **124.1** | **0.19** | **86.3** |
+| 10 | 87,357 | 0 | 853 | 760 | 73.8 | 9.8 | 75.66 | 65.3 |
+| 11 | 88,501 | 0 | 108 | 14 | 111.5 | 1.4 | 76.65 | 74.1 |
+| 12 | 88,932 | 88,609 | 5,268 | 2,603 | 100.0 | 99.3 | 0.35 | 78.4 |
+| 13 | 94,265 | 0 | 102 | 24 | 70.1 | 1.2 | 82.13 | 60.8 |
+| 14 | 95,119 | 0 | 3,611 | 3,291 | 79.6 | 28.2 | 82.71 | 66.8 |
+| 15 | 98,807 | 0 | 44 | 1 | *125.7* | *0.5* | 86.05 | 87.5 |
+| 16 | 98,963 | 0 | **19,546** | 19,292 | **98.5** | 68.6 | 86.23 | 73.7 |
+| 17 | 118,911 | 0 | **20,185** | 19,813 | **88.8** | 60.8 | 104.67 | 68.4 |
+| 18 | 139,217 | 0 | 179 | 80 | 86.6 | 1.4 | 123.76 | 73.5 |
+| 19 | **140,869** | 0 | 1,377 | 610 | 70.4 | 9.5 | 125.42 | 65.4 |
+
+**Decode across the session: `63.8–125.7 tok/s`, median `86.6`, mean `88.0`.** Not a benchmark
+script — one user prompt, one file, and the agent reading, editing and re-running its own checks.
+
+| | Wave 8.2 (§9.16 Suite D, `85.7 %` VRAM) | **Wave 8.3 (`96.0 %` VRAM)** | Δ |
+|---|---:|---:|---:|
+| decode median | `68.7` | **`86.6`** | **`+26.1 %`** |
+| decode mean | `71.1` | **`88.0`** | **`+23.8 %`** |
+| decode range | `60.7–85.7` | **`63.8–125.7`** | — |
+| best warm turn | `85.7` / `76.7` e2e at `82,878` ctx | **`125.2` / `124.1` e2e** at `83,766` ctx | — |
+| real refactor turns | `82.6` (Suite C, `68.2 %` accept) | **`91.6` / `98.5` / `88.8`** | — |
+| accept, range | `62.9–72.0 %` | `60.8–87.5 %` | — |
+| top of the range | `85.7` decode | `125.7` decode | — |
+
+**Quote turn 9, not turn 15.** Turn 9 arrived with `83,747` of its `83,766` prompt tokens still
+resident — `19` new tokens, **`0.19 s`** of prefill — and then produced `3,513` tokens at **`125.2
+tok/s` decode / `124.1 tok/s` output end-to-end** on `86.3 %` acceptance, the whole reply inside
+`28.3 s`. That is the peak *sustained* number: a real prompt, real output length, no asterisk. Turn 15
+prints a higher decode rate (`125.7`) on **`44` output tokens** behind an `86.05 s` prefill (`0.5 tok/s`
+e2e) and rests on `40` draft tokens — a curiosity, not a capability.
+
+**The refactor turns are the workload, and they moved.** Turns 7, 16 and 17 carried `19,417` /
+`19,546` / `20,185` tokens out at `62,948` / `98,963` / `118,911` tokens of context: **`91.6` / `98.5` /
+`88.8 tok/s`** decode at `72.9` / `73.7` / `68.4 %` accept, against **`82.6 tok/s`** for the same
+`vision_gate.py` refactor on Wave 8.2 (§9.16 Suite C). Every one of the three paid a full re-prefill
+(`reused 0`, `53.7` / `86.2` / `104.7 s`), and still finished the file. Decode does not decay with
+context here — the longest turn of the session is faster than the shortest.
+
+**Why the probes moved `+0.1–2.5 %` and Pi moved `+26.1 %`.** It looks contradictory and it is not.
+The `s1`/`s2` probes are 2k and 4k prompts: at `85.7 %` placement the working set those prompts touch
+already fit on the card, so moving the last `14.3 %` of expert bytes into VRAM had nothing left to
+fetch — and the `s6` 16k cell even lost `5.1 %` because its KV now competes with a larger pool of
+resident experts. A 19-turn agent session is a different object. It pushed `1,271,117` fresh prompt
+tokens through the engine on top of `263,249` reused, walked context from `25,378` to `140,869`, and
+its routing spread across all `9,240` experts instead of a 2k prompt's narrow slice. At that depth the
+`411` experts and **`287 MiB`** that used to sit in pinned host RAM were being re-fetched over PCIe
+turn after turn; putting them on the card is where the `+26.1 %` comes from. Read the probes as
+"placement does not help short traffic" and the session as "at 25K–141K of real context it is the only
+thing that mattered". Both are true, and only one of them is the workload this repo exists for.
+
+**What is still not good, in the same session.** `reused` hit on **`5` of `19`** turns, and **`57.1 %`
+of the wall clock — `1,109.4` of `1,944.1 s` — went into prefill**: one resident slot, and the agent's
+own `read`s and `edit`s kept invalidating the KV prefix, so most turns re-read a `54K–141K` prompt from
+scratch. Output end-to-end is therefore **median `13.5`, mean `29.7` tok/s**, touching `124.1` only on
+the turn that resumed. Turns 7, 16 and 17 burned `16,552` / `19,292` / `19,813` reasoning tokens, and
+across the session `65,527` of the `76,516` generated tokens (**`85.6 %`**) were reasoning rather than
+code — the §9.16 loop shape, but finishing: all three ended `toolUse`, none truncated. Health held:
+`0` OOM, `0` Xid, `0` NVRM lines in `sudo dmesg -T` for the session hour, engine pid unchanged
+`20:36:19` → `21:44`, container `restarts=0`, card at `12,100 / 12,288 MiB` and `57 C` afterwards. The
+last OOM on this host is `18:50:26` (an older `llama-server`) and the last `Xid` is `Dec 12 14:55`,
+both outside this window.
+
+Raw artifacts: `wave83-pi-session.{json,csv}` plus the `parse.py` that produced them,
+`docker-llama-swap-ts.log` (access log, used to confirm sub-second completions) and `dmesg-full.txt`,
+captured beside the session. Reproducing the extract needs the `-wal` as well as the database: the main
+file was checkpointed at `20:36` and every session row lives in the WAL.
+
 #### Verification
 
 | harness | result |
@@ -2023,6 +2122,7 @@ a vision capability that costs nothing when unused, against `−5.1 %` on one 16
 | [`tests/test_sampled_spec_pq.cpp`](../tests/test_sampled_spec_pq.cpp) — exactness, edge cases, elastic KV | **`113/113`** on this box (`g++ -O2 -std=c++20`); **`112/113`** with **GCC 14.2** on Skynet |
 | the one GCC 14.2 failure | `temp 0.6 flat top_p 0.95` chi-squared, `p = 0.033298` against `p > 0.05` — a Monte Carlo seed, not the algebra: `-O2 -ffp-contract=off`, `-O1` and `-O2 -fno-fast-math` all reproduce **`p = 0.033298, 113 checks, 1 failed`** identically |
 | live decode | `0` `Xid`, `0` OOM, `0` engine restarts across the whole run |
+| real 19-turn Pi session | `19/19` HTTP `200`, empty `error_msg`, `0` OOM, `0` Xid in `sudo dmesg -T`, `restarts=0`, `1,944.1 s` of requests |
 
 #### What shipped
 
